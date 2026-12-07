@@ -8,6 +8,7 @@ from quadros._legacy_render_nek_isosurface_views import (
     average_velocity_gradients,
     extract_isosurfaces_for_field,
     gll_nodes,
+    node_mass,
     parse_iso_specs,
     renderable_field_names,
     scalar_values,
@@ -193,10 +194,10 @@ def test_q_isosurface_reaches_scalar_values(monkeypatch) -> None:
     assert stats[specs[0]]["points"] > 0
 
 
-def _box_element(n: int, x0: float, velocity):
-    """Affine element [x0, x0 + 1] x [0, 1] x [0, 1] with n GLL points per direction."""
+def _box_element(n: int, x0: float, velocity, length: float = 1.0):
+    """Affine element [x0, x0 + length] x [0, 1] x [0, 1] with n GLL points per direction."""
     g = 0.5 * (gll_nodes(n) + 1.0)
-    z, y, x = np.meshgrid(g, g, g + x0, indexing="ij")
+    z, y, x = np.meshgrid(g, g, length * g + x0, indexing="ij")
     return _Elem(np.stack((x, y, z), axis=0), np.stack(velocity(x, y, z), axis=0))
 
 
@@ -226,3 +227,36 @@ def test_gradient_average_takes_the_mean_on_a_shared_face() -> None:
     np.testing.assert_allclose(gl[..., 0, 1, 0], 1.0, atol=1e-10)
     np.testing.assert_allclose(gr[..., -1, 1, 0], 3.0, atol=1e-10)
     np.testing.assert_allclose(gl[..., -1, 0, 0], 2.0, atol=1e-10)
+
+
+def test_node_mass_sums_to_the_element_volume() -> None:
+    """The GLL quadrature integrates a constant exactly: the masses of a 2 x 1 x 1 box sum to 2."""
+    elem = _box_element(6, 0.0, lambda x, y, z: (x, y, z), length=2.0)
+    np.testing.assert_allclose(node_mass(elem).sum(), 2.0, rtol=1e-12)
+
+
+def test_mass_weighted_average_keeps_a_continuous_gradient() -> None:
+    """A linear velocity has one gradient everywhere: the mass-weighted average changes nothing."""
+    vel = lambda x, y, z: (0.3 * x + 0.1 * y, -0.2 * y + 0.4 * z, 0.5 * x - 0.1 * z)  # noqa: E731
+    left, right = _box_element(6, 0.0, vel), _box_element(6, 1.0, vel, length=2.0)
+    before = [velocity_gradient(left).copy(), velocity_gradient(right).copy()]
+    average_velocity_gradients([left, right], weight="mass")
+    for elem, ref in zip((left, right), before):
+        np.testing.assert_allclose(velocity_gradient(elem), ref, atol=1e-12)
+
+
+def test_mass_weighted_average_on_a_shared_face() -> None:
+    """v = x on [0, 1] and v = 3 x - 2 on [1, 3]: dv/dx jumps from 1 to 3 at x = 1.
+
+    The right element is twice as long, so its face nodes carry twice the mass (the
+    end GLL weights are equal). The mass-weighted dv/dx on the face is (1*1 + 2*3)/3 = 7/3;
+    the plain mean would be 2.
+    """
+    left = _box_element(5, 0.0, lambda x, y, z: (x, x, np.zeros_like(z)))
+    right = _box_element(5, 1.0, lambda x, y, z: (x, 3.0 * x - 2.0, np.zeros_like(z)), length=2.0)
+    average_velocity_gradients([left, right], weight="mass")
+    gl, gr = velocity_gradient(left), velocity_gradient(right)
+    np.testing.assert_allclose(gl[..., -1, 1, 0], 7.0 / 3.0, atol=1e-10)
+    np.testing.assert_allclose(gr[..., 0, 1, 0], 7.0 / 3.0, atol=1e-10)
+    np.testing.assert_allclose(gl[..., 0, 1, 0], 1.0, atol=1e-10)
+    np.testing.assert_allclose(gr[..., -1, 1, 0], 3.0, atol=1e-10)

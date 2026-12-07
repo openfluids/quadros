@@ -91,6 +91,9 @@ CONTOUR_COMPUTE_SCALARS = env_bool("NEK_CONTOUR_COMPUTE_SCALARS", True)
 GRADIENT_AVERAGE = env_bool("NEK_GRADIENT_AVERAGE", False)
 GRADIENT_AVERAGE_TOLERANCE = float(os.environ.get("NEK_GRADIENT_AVERAGE_TOLERANCE", "1e-5"))
 GRADIENT_AVERAGE_MARGIN = float(os.environ.get("NEK_GRADIENT_AVERAGE_MARGIN", "1.0"))
+GRADIENT_AVERAGE_WEIGHT = os.environ.get("NEK_GRADIENT_AVERAGE_WEIGHT", "count").strip().lower()
+if GRADIENT_AVERAGE_WEIGHT not in ("count", "mass"):
+    raise ValueError(f"NEK_GRADIENT_AVERAGE_WEIGHT must be count or mass, not {GRADIENT_AVERAGE_WEIGHT!r}.")
 SURFACE_CLEAN = env_bool("NEK_SURFACE_CLEAN", True)
 SURFACE_CLEAN_TOLERANCE = float(os.environ.get("NEK_SURFACE_CLEAN_TOLERANCE", "1e-10"))
 SURFACE_SMOOTH_METHOD = os.environ.get("NEK_SURFACE_SMOOTH_METHOD", "laplacian").lower()
@@ -1162,17 +1165,51 @@ def _velocity_gradient(elem) -> np.ndarray:
     return reference @ inv_jac
 
 
-def average_velocity_gradients(elems, tolerance: float = 1e-5) -> dict:
+def node_mass(elem) -> np.ndarray:
+    """Return the GLL quadrature mass of each node of one element, shape (lz, ly, lx).
+
+    The mass is w_k w_j w_i |det J|, with w the GLL weights and J the Jacobian of
+    the map from the reference cube. This is Nek5000's bm1.
+    """
+    pos = np.asarray(elem.pos, dtype=np.float64)
+    lz, ly, lx = pos.shape[1:]
+    matrices = (
+        gll_differentiation_matrix(lx),
+        gll_differentiation_matrix(ly),
+        gll_differentiation_matrix(lz),
+    )
+    jac = np.stack([_reference_derivatives(pos[axis], matrices) for axis in range(3)], axis=0)
+    jac = np.moveaxis(jac, (0, 1), (-2, -1))
+    weights = [gll_weights(n) for n in (lz, ly, lx)]
+    tensor = weights[0][:, None, None] * weights[1][None, :, None] * weights[2][None, None, :]
+    return tensor * np.abs(np.linalg.det(jac))
+
+
+def gll_weights(n: int) -> np.ndarray:
+    """Return the Gauss-Lobatto-Legendre quadrature weights for n nodes."""
+    order = n - 1
+    coeff = np.zeros(n)
+    coeff[-1] = 1.0
+    pn = legendre.legval(gll_nodes(n), coeff)
+    return 2.0 / (order * (order + 1) * pn**2)
+
+
+def average_velocity_gradients(elems, tolerance: float = 1e-5, weight: str = "count") -> dict:
     """Replace the per-element velocity gradient by its average over shared nodes.
 
     Each element differentiates its own velocity, so the gradient jumps at a face
-    that two elements share. Here every GLL node takes the mean of the gradients
-    of all elements in ``elems`` that hold a node at the same position (to
-    ``tolerance``, absolute). The averaged gradient is continuous across faces
-    between elements of ``elems``. It goes into the gradient cache, so every
-    vortex scalar of these elements uses it. Elements outside ``elems`` keep the
-    per-element gradient.
+    that two elements share. Here every GLL node takes the average of the
+    gradients of all elements in ``elems`` that hold a node at the same position
+    (to ``tolerance``, absolute). With ``weight="count"`` it is the plain mean.
+    With ``weight="mass"`` each element's value is weighted by its node mass
+    (``node_mass``), as Nek5000 does with dssum of bm1-weighted fields divided by
+    the summed bm1. The averaged gradient is continuous across faces between
+    elements of ``elems``. It goes into the gradient cache, so every vortex scalar
+    of these elements uses it. Elements outside ``elems`` keep the per-element
+    gradient.
     """
+    if weight not in ("count", "mass"):
+        raise ValueError(f"weight must be count or mass, not {weight!r}.")
     elems = list(elems)
     if not elems:
         return {"elements": 0, "nodes": 0, "shared_nodes": 0}
@@ -1186,10 +1223,16 @@ def average_velocity_gradients(elems, tolerance: float = 1e-5) -> dict:
     key = np.round(pos / tolerance).astype(np.int64)
     _, inverse, counts = np.unique(key, axis=0, return_inverse=True, return_counts=True)
     inverse = inverse.ravel()
-    flat = np.concatenate([g.reshape(-1, 9) for g in grads])
+    if weight == "mass":
+        node_weights = np.concatenate([node_mass(elem).ravel() for elem in elems])
+    else:
+        node_weights = np.ones(inverse.size)
+    flat = np.concatenate([g.reshape(-1, 9) for g in grads]) * node_weights[:, None]
     sums = np.zeros((counts.size, 9))
     np.add.at(sums, inverse, flat)
-    averaged = (sums / counts[:, None])[inverse]
+    totals = np.zeros(counts.size)
+    np.add.at(totals, inverse, node_weights)
+    averaged = (sums / totals[:, None])[inverse]
     per_elem = int(np.prod(sizes[0]))
     for k, elem in enumerate(elems):
         block = averaged[k * per_elem:(k + 1) * per_elem]
@@ -1926,6 +1969,7 @@ def render_case(case: RenderCase, scenes: tuple[SceneSpec, ...]) -> None:
                 gradient_average_stats = average_velocity_gradients(
                     (elem for elem in field.elem if elem_intersects_roi(elem, union)),
                     GRADIENT_AVERAGE_TOLERANCE,
+                    GRADIENT_AVERAGE_WEIGHT,
                 )
             log().info("Velocity gradient averaged over shared nodes", **gradient_average_stats)
 
@@ -1968,6 +2012,7 @@ def render_case(case: RenderCase, scenes: tuple[SceneSpec, ...]) -> None:
                 "gradient_average": GRADIENT_AVERAGE,
                 "gradient_average_tolerance": GRADIENT_AVERAGE_TOLERANCE if GRADIENT_AVERAGE else None,
                 "gradient_average_margin": GRADIENT_AVERAGE_MARGIN if GRADIENT_AVERAGE else None,
+                "gradient_average_weight": GRADIENT_AVERAGE_WEIGHT if GRADIENT_AVERAGE else None,
                 "gradient_average_stats": gradient_average_stats,
                 "surface_clean": SURFACE_CLEAN,
                 "surface_clean_tolerance": SURFACE_CLEAN_TOLERANCE,

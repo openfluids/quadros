@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from quadros._legacy_render_nek_isosurface_views import (
+    average_velocity_gradients,
     extract_isosurfaces_for_field,
     gll_nodes,
     parse_iso_specs,
@@ -190,3 +191,38 @@ def test_q_isosurface_reaches_scalar_values(monkeypatch) -> None:
     assert scalar_values(elem, omx_specs[0].field).shape == elem.vel.shape[1:]
     _surfaces, stats = extract_isosurfaces_for_field(_Field(elem), list(specs), _Scene())
     assert stats[specs[0]]["points"] > 0
+
+
+def _box_element(n: int, x0: float, velocity):
+    """Affine element [x0, x0 + 1] x [0, 1] x [0, 1] with n GLL points per direction."""
+    g = 0.5 * (gll_nodes(n) + 1.0)
+    z, y, x = np.meshgrid(g, g, g + x0, indexing="ij")
+    return _Elem(np.stack((x, y, z), axis=0), np.stack(velocity(x, y, z), axis=0))
+
+
+def test_gradient_average_keeps_a_continuous_gradient() -> None:
+    """A velocity linear in x, y, z has the same gradient in both elements: averaging changes nothing."""
+    vel = lambda x, y, z: (0.3 * x + 0.1 * y, -0.2 * y + 0.4 * z, 0.5 * x - 0.1 * z)  # noqa: E731
+    left, right = _box_element(6, 0.0, vel), _box_element(6, 1.0, vel)
+    before = [velocity_gradient(left).copy(), velocity_gradient(right).copy()]
+    stats = average_velocity_gradients([left, right])
+    assert stats["shared_nodes"] == 36
+    for elem, ref in zip((left, right), before):
+        np.testing.assert_allclose(velocity_gradient(elem), ref, atol=1e-12)
+
+
+def test_gradient_average_takes_the_mean_on_a_shared_face() -> None:
+    """u = x**2 on the left and u = 2 x - 1 on the right is continuous, its derivative jumps at x = 1.
+
+    du/dx is 2 on both sides of the face, so it does not jump; dv/dx does: v = x (left), v = 3 x - 2 (right).
+    On the shared face the averaged dv/dx is 2; away from the face each element keeps its own value.
+    """
+    left = _box_element(5, 0.0, lambda x, y, z: (x**2, x, np.zeros_like(z)))
+    right = _box_element(5, 1.0, lambda x, y, z: (2.0 * x - 1.0, 3.0 * x - 2.0, np.zeros_like(z)))
+    average_velocity_gradients([left, right])
+    gl, gr = velocity_gradient(left), velocity_gradient(right)
+    np.testing.assert_allclose(gl[..., -1, 1, 0], 2.0, atol=1e-10)
+    np.testing.assert_allclose(gr[..., 0, 1, 0], 2.0, atol=1e-10)
+    np.testing.assert_allclose(gl[..., 0, 1, 0], 1.0, atol=1e-10)
+    np.testing.assert_allclose(gr[..., -1, 1, 0], 3.0, atol=1e-10)
+    np.testing.assert_allclose(gl[..., -1, 0, 0], 2.0, atol=1e-10)

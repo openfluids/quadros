@@ -86,6 +86,11 @@ CONTOUR_METHOD = os.environ.get("NEK_CONTOUR_METHOD", "contour").lower()
 CONTOUR_COMPUTE_NORMALS = env_bool("NEK_CONTOUR_COMPUTE_NORMALS", True)
 CONTOUR_COMPUTE_GRADIENTS = env_bool("NEK_CONTOUR_COMPUTE_GRADIENTS", False)
 CONTOUR_COMPUTE_SCALARS = env_bool("NEK_CONTOUR_COMPUTE_SCALARS", True)
+# Average the velocity gradient over the GLL nodes that neighbouring elements share,
+# before any vortex scalar is formed. Off by default, so older renders reproduce.
+GRADIENT_AVERAGE = env_bool("NEK_GRADIENT_AVERAGE", False)
+GRADIENT_AVERAGE_TOLERANCE = float(os.environ.get("NEK_GRADIENT_AVERAGE_TOLERANCE", "1e-5"))
+GRADIENT_AVERAGE_MARGIN = float(os.environ.get("NEK_GRADIENT_AVERAGE_MARGIN", "1.0"))
 SURFACE_CLEAN = env_bool("NEK_SURFACE_CLEAN", True)
 SURFACE_CLEAN_TOLERANCE = float(os.environ.get("NEK_SURFACE_CLEAN_TOLERANCE", "1e-10"))
 SURFACE_SMOOTH_METHOD = os.environ.get("NEK_SURFACE_SMOOTH_METHOD", "laplacian").lower()
@@ -1157,6 +1162,45 @@ def _velocity_gradient(elem) -> np.ndarray:
     return reference @ inv_jac
 
 
+def average_velocity_gradients(elems, tolerance: float = 1e-5) -> dict:
+    """Replace the per-element velocity gradient by its average over shared nodes.
+
+    Each element differentiates its own velocity, so the gradient jumps at a face
+    that two elements share. Here every GLL node takes the mean of the gradients
+    of all elements in ``elems`` that hold a node at the same position (to
+    ``tolerance``, absolute). The averaged gradient is continuous across faces
+    between elements of ``elems``. It goes into the gradient cache, so every
+    vortex scalar of these elements uses it. Elements outside ``elems`` keep the
+    per-element gradient.
+    """
+    elems = list(elems)
+    if not elems:
+        return {"elements": 0, "nodes": 0, "shared_nodes": 0}
+    grads = [_velocity_gradient(elem) for elem in elems]
+    sizes = [g.shape[:3] for g in grads]
+    if len(set(sizes)) != 1:
+        raise ValueError("Gradient averaging needs the same node count in every element.")
+    pos = np.concatenate(
+        [np.moveaxis(np.asarray(elem.pos, dtype=np.float64), 0, -1).reshape(-1, 3) for elem in elems]
+    )
+    key = np.round(pos / tolerance).astype(np.int64)
+    _, inverse, counts = np.unique(key, axis=0, return_inverse=True, return_counts=True)
+    inverse = inverse.ravel()
+    flat = np.concatenate([g.reshape(-1, 9) for g in grads])
+    sums = np.zeros((counts.size, 9))
+    np.add.at(sums, inverse, flat)
+    averaged = (sums / counts[:, None])[inverse]
+    per_elem = int(np.prod(sizes[0]))
+    for k, elem in enumerate(elems):
+        block = averaged[k * per_elem:(k + 1) * per_elem]
+        _VELOCITY_GRADIENTS[elem] = block.reshape(*sizes[0], 3, 3)
+    return {
+        "elements": len(elems),
+        "nodes": int(inverse.size),
+        "shared_nodes": int(np.count_nonzero(counts > 1)),
+    }
+
+
 def vortex_scalar(elem, field_name: str) -> np.ndarray:
     """Return one vortex scalar on an element.
 
@@ -1866,6 +1910,25 @@ def render_case(case: RenderCase, scenes: tuple[SceneSpec, ...]) -> None:
             renderable_fields=list(renderable_fields),
         )
 
+        gradient_average_stats = None
+        if GRADIENT_AVERAGE:
+            boxes = [scene.roi_bounds for scene in scenes]
+            if any(box is None for box in boxes):
+                union = None
+            else:
+                m = GRADIENT_AVERAGE_MARGIN
+                union = (
+                    min(b[0] for b in boxes) - m, max(b[1] for b in boxes) + m,
+                    min(b[2] for b in boxes) - m, max(b[3] for b in boxes) + m,
+                    min(b[4] for b in boxes) - m, max(b[5] for b in boxes) + m,
+                )
+            with log().timed("average_velocity_gradients", tolerance=GRADIENT_AVERAGE_TOLERANCE):
+                gradient_average_stats = average_velocity_gradients(
+                    (elem for elem in field.elem if elem_intersects_roi(elem, union)),
+                    GRADIENT_AVERAGE_TOLERANCE,
+                )
+            log().info("Velocity gradient averaged over shared nodes", **gradient_average_stats)
+
         with log().timed("build_body_mesh", object=case.object_name):
             body = make_body_mesh(case.object_name)
 
@@ -1902,6 +1965,10 @@ def render_case(case: RenderCase, scenes: tuple[SceneSpec, ...]) -> None:
                 "contour_compute_gradients": CONTOUR_COMPUTE_GRADIENTS,
                 "contour_compute_scalars": CONTOUR_COMPUTE_SCALARS,
                 "skip_missing_iso": SKIP_MISSING_ISO,
+                "gradient_average": GRADIENT_AVERAGE,
+                "gradient_average_tolerance": GRADIENT_AVERAGE_TOLERANCE if GRADIENT_AVERAGE else None,
+                "gradient_average_margin": GRADIENT_AVERAGE_MARGIN if GRADIENT_AVERAGE else None,
+                "gradient_average_stats": gradient_average_stats,
                 "surface_clean": SURFACE_CLEAN,
                 "surface_clean_tolerance": SURFACE_CLEAN_TOLERANCE,
                 "default_surface_smooth_method": SURFACE_SMOOTH_METHOD,

@@ -20,7 +20,7 @@ FRAME = Path("case/cube0_f00001_front.png")
 def _render(run: RenderRun, source: Path = A, views: tuple[str, ...] = ("front",), color: str = "red") -> None:
     label = source.name.replace(".", "_")
     relative = Path("case") / f"{label}_render_manifest.json"
-    with run.snapshot(source, relative) as stage:
+    with run.snapshot(source, relative) as (stage, record):
         case = stage / "case"
         case.mkdir()
         records = []
@@ -29,7 +29,7 @@ def _render(run: RenderRun, source: Path = A, views: tuple[str, ...] = ("front",
             Image.new("RGB", (12, 16), color).save(path)
             records.append({"path": str(path), "bytes": path.stat().st_size, "width": 12, "height": 16, "view": view})
         log = case / f"{label}_render.log"
-        log.write_text(str(case))
+        log.write_text(str(case.relative_to(stage)))
         data = {
             "images": records,
             "source_file": str(source),
@@ -37,7 +37,7 @@ def _render(run: RenderRun, source: Path = A, views: tuple[str, ...] = ("front",
             "log_path": str(log),
             "expected_frames": len(views),
         }
-        (stage / relative).write_text(json.dumps(data))
+        record.update(data)
 
 
 def test_current_attempt_only_and_movable_results(tmp_path: Path) -> None:
@@ -51,7 +51,7 @@ def test_current_attempt_only_and_movable_results(tmp_path: Path) -> None:
         _render(run, B)
     assert [f["istep"] for f in verified_images(out)] == [1, 2]
     assert ".quadros-stage" not in (out / MANIFEST).read_text()
-    assert next((out / "case").glob("*00001_render.log")).read_text() == str(out / "case")
+    assert next((out / "case").glob("*00001_render.log")).read_text() == "case"
     with RenderRun(out, [B]) as run:
         _render(run, B)
     moved = out.rename(tmp_path / "moved")
@@ -194,3 +194,52 @@ def test_invalid_recovery_entries_are_rejected_before_cleanup(tmp_path: Path) ->
     with pytest.raises(ValueError, match="Unrelated output"), RenderRun(tmp_path, [A]):
         pytest.fail("invalid recovery record accepted")
     assert unrelated.read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize("fail", [True, False])
+def test_only_write_full_index_at_start_and_finish(tmp_path, monkeypatch, fail):
+    from quadros import outputs
+
+    statuses = []
+    write = outputs._write_json
+
+    def track(path, data):
+        if path.name == "manifest_index.json":
+            statuses.append(data["status"])
+        write(path, data)
+
+    monkeypatch.setattr(outputs, "_write_json", track)
+    sources = [Path(f"cube0.f{i:05d}") for i in range(1, 9)]
+    try:
+        with RenderRun(tmp_path, sources) as run:
+            for source in sources:
+                if fail and source == sources[-1]:
+                    with run.checking(source):
+                        raise RuntimeError("interrupted")
+                _render(run, source)
+    except RuntimeError as error:
+        assert fail and str(error) == "interrupted"
+    assert statuses == ["pending", "failed" if fail else "success"]
+    index = json.loads((tmp_path / "manifest_index.json").read_text())
+    assert index["manifest_count"] == len(sources) - int(fail)
+    assert index["manifests"][-1]["status"] == statuses[-1]
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_cleanup_rejects_replaced_frame_symlink(tmp_path, legacy):
+    with RenderRun(tmp_path, [A]) as run:
+        _render(run, views=("front", "side"))
+    if legacy:
+        path = tmp_path / MANIFEST
+        data = json.loads(path.read_text())
+        for record in data["images"]:
+            record.pop("path_relative_to_output_root")
+        path.write_text(json.dumps(data))
+    side = tmp_path / "case/cube0_f00001_side.png"
+    original = tmp_path / "case/cube0_f00001_original.png"
+    side.rename(original)
+    side.symlink_to(original.name)
+    before = original.read_bytes()
+    with pytest.raises(ValueError, match="Unsafe render destination"), RenderRun(tmp_path, [A]) as run:
+        _render(run, views=("front",))
+    assert side.is_symlink() and original.read_bytes() == before

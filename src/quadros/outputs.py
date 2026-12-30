@@ -21,7 +21,7 @@ def _write_json(path: Path, data: dict) -> None:
     tmp = Path(stream.name)
     try:
         with stream:
-            json.dump(data, stream, indent=2)
+            json.dump(data, stream, indent=2, allow_nan=False)
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
@@ -137,7 +137,7 @@ class RenderRun:
             raise
 
     @contextmanager
-    def snapshot(self, snapshot: Path, manifest: Path) -> Iterator[Path]:
+    def snapshot(self, snapshot: Path, manifest: Path) -> Iterator[tuple[Path, dict]]:
         with self.checking(snapshot):
             _target(self.root, manifest)
             work = Path(mkdtemp(dir=self.root, prefix=".quadros-stage-"))
@@ -145,11 +145,11 @@ class RenderRun:
             stage.mkdir()
             _write_json(self.journal, {"work": work.name, "files": {}})
             try:
-                yield stage
-                self._publish(snapshot, work, manifest)
+                record: dict = {}
+                yield stage, record
+                self._publish(snapshot, work, manifest, record)
             finally:
                 self._recover()
-            self._index("pending")
 
     def _recover(self) -> None:
         """Undo an interrupted publication. Each restore is safe to repeat."""
@@ -177,10 +177,9 @@ class RenderRun:
         self.journal.unlink()
         shutil.rmtree(work, ignore_errors=True)
 
-    def _publish(self, snapshot: Path, work: Path, relative: Path) -> None:
+    def _publish(self, snapshot: Path, work: Path, relative: Path, data: dict) -> None:
         stage = work / "new"
         manifest = _target(stage, relative)
-        data = load_manifest(manifest)
         if Path(source_name(data)).resolve() != snapshot.resolve():
             raise ValueError(f"{manifest}: unexpected snapshot for {snapshot}")
         data["source_file"] = str(snapshot)
@@ -199,7 +198,6 @@ class RenderRun:
                 log = Path(data[key])
                 name = log.relative_to(stage)
                 data[key] = str(self.root / name)
-                log.write_text(log.read_text(encoding="utf-8").replace(str(stage), str(self.root)), encoding="utf-8")
                 files.append(name)
         files.append(relative)  # Publish the manifest last.
         previous = self._previous(snapshot, dest)

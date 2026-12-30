@@ -36,8 +36,8 @@ def _records(data: dict, key: str) -> list[dict]:
 
 
 def _relative_path(root: Path, name: str) -> Path:
-    path = (root / name).resolve()
-    if not path.is_relative_to(root):
+    path = root / name
+    if not path.resolve().is_relative_to(root):
         raise ValueError(f"Path outside the output directory: {name}")
     return path
 
@@ -48,14 +48,15 @@ def _legacy_path(base: Path, name: str) -> Path:
         raise ValueError("Missing path in manifest")
     path = Path(name)
     if path.is_absolute() or (base / path).exists():
-        return (base / path).resolve()
+        return base / path
     for parent in path.parents:
         if parent.name == base.name:
-            return (base / path.relative_to(parent)).resolve()
-    return (base / path).resolve()
+            return base / path.relative_to(parent)
+    return base / path
 
 
 def frame_path(record: dict, manifest: Path, root: Path | None = None) -> Path:
+    """Keep the recorded path intact so cleanup can reject symlinks before deleting files."""
     relative = record.get("path_relative_to_output_root")
     if isinstance(relative, str) and relative:
         if root is None:
@@ -77,7 +78,7 @@ def checked_frames(data: dict, manifest: Path, root: Path | None = None) -> list
     frames = []
     seen = set()
     for record in records:
-        path = frame_path(record, manifest, root)
+        path = frame_path(record, manifest, root).resolve()
         if path in seen:
             raise ValueError(f"{source}: duplicate frame destination {path}")
         seen.add(path)
@@ -138,7 +139,7 @@ def _verify(path: Path) -> tuple[list[dict], list[str]]:
                 _relative_path(root, relative)
                 if isinstance(relative, str)
                 else _legacy_path(root, entry.get("manifest", ""))
-            )
+            ).resolve()
             data = load_manifest(path)
         source = source_name(data)
         if source in sources or entry.get("snapshot") and entry["snapshot"] != source:

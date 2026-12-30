@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
-import numpy as np
+import json
+from pathlib import Path
 
+import numpy as np
+import pytest
+
+from quadros import _legacy_render_nek_isosurface_views as renderer
 from quadros._legacy_render_nek_isosurface_views import (
     average_velocity_gradients,
     extract_isosurfaces_for_field,
@@ -194,7 +199,7 @@ def test_q_isosurface_reaches_scalar_values(monkeypatch) -> None:
     assert stats[specs[0]]["points"] > 0
 
 
-def _box_element(n: int, x0: float, velocity, length: float = 1.0):
+def _box_element(n: int, x0: float, velocity, length: float = 1.0) -> _Elem:
     """Affine element [x0, x0 + length] x [0, 1] x [0, 1] with n GLL points per direction."""
     g = 0.5 * (gll_nodes(n) + 1.0)
     z, y, x = np.meshgrid(g, g, length * g + x0, indexing="ij")
@@ -213,7 +218,7 @@ def test_gradient_average_keeps_a_continuous_gradient() -> None:
 
 
 def test_gradient_average_takes_the_mean_on_a_shared_face() -> None:
-    """u = x**2 on the left and u = 2 x - 1 on the right is continuous, its derivative jumps at x = 1.
+    """Check a continuous velocity with a jump in dv/dx at x = 1.
 
     du/dx is 2 on both sides of the face, so it does not jump; dv/dx does: v = x (left), v = 3 x - 2 (right).
     On the shared face the averaged dv/dx is 2; away from the face each element keeps its own value.
@@ -260,3 +265,83 @@ def test_mass_weighted_average_on_a_shared_face() -> None:
     np.testing.assert_allclose(gr[..., 0, 1, 0], 7.0 / 3.0, atol=1e-10)
     np.testing.assert_allclose(gl[..., 0, 1, 0], 1.0, atol=1e-10)
     np.testing.assert_allclose(gr[..., -1, 1, 0], 3.0, atol=1e-10)
+
+
+@pytest.mark.parametrize("offset, expected", [(6e-6, 16), (1.1e-5, 0)])
+def test_gradient_average_uses_physical_distance(offset: float, expected: int) -> None:
+    """Two close faces can fall in different rounding bins."""
+    left = _box_element(4, 0.0, lambda x, y, z: (x, x, z))
+    right = _box_element(4, 1.0 + offset, lambda x, y, z: (x, 3 * x, z))
+    stats = average_velocity_gradients([left, right], tolerance=1e-5)
+    assert stats == {"elements": 2, "nodes": 128, "shared_nodes": expected}
+    np.testing.assert_allclose(scalar_values(left, "omz")[..., -1], 2 if expected else 1, rtol=1e-12)
+    np.testing.assert_allclose(scalar_values(right, "omz")[..., 0], 2 if expected else 3, rtol=1e-12)
+
+
+@pytest.mark.parametrize("tolerance", [0.0, -1.0, np.inf, np.nan])
+def test_gradient_average_rejects_invalid_tolerance(tolerance: float) -> None:
+    with pytest.raises(ValueError, match="tolerance"):
+        average_velocity_gradients([], tolerance=tolerance)
+
+
+def test_gradient_average_rejects_merging_distinct_nodes_in_one_element() -> None:
+    elem = _box_element(4, 0.0, lambda x, y, z: (x, x**2, z))
+    with pytest.raises(ValueError, match="same element"):
+        average_velocity_gradients([elem], tolerance=0.3)
+
+
+def test_gradient_average_rejects_invalid_weight() -> None:
+    with pytest.raises(ValueError, match="weight"):
+        average_velocity_gradients([], weight="bad")
+
+
+@pytest.mark.parametrize("margin", ["-1", "inf", "nan"])
+def test_invalid_gradient_margin(monkeypatch: pytest.MonkeyPatch, margin: str) -> None:
+    monkeypatch.setenv("NEK_GRADIENT_AVERAGE_MARGIN", margin)
+    with pytest.raises(ValueError, match="MARGIN"):
+        renderer._gradient_options()
+
+
+@pytest.mark.parametrize("vortex", [False, True])
+def test_gradient_average_render_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, vortex: bool) -> None:
+    """Read a Nek snapshot and extract the actual contour without opening a window."""
+    pymech = pytest.importorskip("pymech.core")
+    from pymech.neksuite import writenek
+
+    data = pymech.HexaData(3, 3, [5, 5, 5], [3, 3, 1, 0, 0])
+    data.time, data.istep, data.wdsz, data.endian = 0.0, 1, 8, "little"
+    for i, elem in enumerate(data.elem):
+        box = _box_element(5, float(i), lambda x, y, z: (x, x + 2 * np.maximum(x - 1, 0), z))
+        elem.pos[:] = box.pos
+        elem.vel[:] = box.vel
+        elem.pres[0] = box.pos[0]
+    source = tmp_path / "cube0.f00001"
+    writenek(str(source), data)
+    monkeypatch.setattr(renderer, "GRADIENT_AVERAGE", True)
+    monkeypatch.setattr(renderer, "GRADIENT_AVERAGE_TOLERANCE", 1e-5)
+    monkeypatch.setattr(renderer, "GRADIENT_AVERAGE_MARGIN", 0.0)
+    monkeypatch.setattr(renderer, "GRADIENT_AVERAGE_WEIGHT", "mass")
+    scenes = [renderer.scene_from_dict({"iso_specs": "p=1.5", "views": [], "roi": "none"}, False)]
+    if vortex:
+        scenes.append(
+            renderer.scene_from_dict(
+                {
+                    "name": "vortex",
+                    "iso_specs": [],
+                    "compositions": ["curl:omz=1.5"],
+                    "roi": "0.5,1.5,0,1,0,1",
+                    "views": [],
+                    "surface_smooth_method": "none",
+                },
+                False,
+            )
+        )
+    case = renderer.RenderCase(source, tmp_path, "sample", "cube")
+    renderer.render_case(case, tuple(scenes))
+    manifest = json.loads((tmp_path / "sample_render_manifest.json").read_text())
+    stats = manifest["render_quality"]["gradient_average_stats"]
+    if vortex:
+        assert stats == {"elements": 2, "nodes": 250, "shared_nodes": 25}
+        assert any(c["field"] == "omz" and c["points"] > 0 for c in manifest["isocontours"])
+    else:
+        assert stats is None

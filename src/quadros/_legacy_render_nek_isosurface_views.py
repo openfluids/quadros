@@ -10,9 +10,11 @@ import traceback
 import weakref
 import xml.etree.ElementTree as ET
 from collections import defaultdict
+from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 
 os.environ.setdefault("PYVISTA_OFF_SCREEN", "true")
@@ -89,11 +91,28 @@ CONTOUR_COMPUTE_SCALARS = env_bool("NEK_CONTOUR_COMPUTE_SCALARS", True)
 # Average the velocity gradient over the GLL nodes that neighbouring elements share,
 # before any vortex scalar is formed. Off by default, so older renders reproduce.
 GRADIENT_AVERAGE = env_bool("NEK_GRADIENT_AVERAGE", False)
-GRADIENT_AVERAGE_TOLERANCE = float(os.environ.get("NEK_GRADIENT_AVERAGE_TOLERANCE", "1e-5"))
-GRADIENT_AVERAGE_MARGIN = float(os.environ.get("NEK_GRADIENT_AVERAGE_MARGIN", "1.0"))
-GRADIENT_AVERAGE_WEIGHT = os.environ.get("NEK_GRADIENT_AVERAGE_WEIGHT", "count").strip().lower()
-if GRADIENT_AVERAGE_WEIGHT not in ("count", "mass"):
-    raise ValueError(f"NEK_GRADIENT_AVERAGE_WEIGHT must be count or mass, not {GRADIENT_AVERAGE_WEIGHT!r}.")
+
+
+def _validate_gradient_options(tolerance: float, weight: str) -> None:
+    if not np.isfinite(tolerance) or tolerance <= 0:
+        raise ValueError("NEK_GRADIENT_AVERAGE_TOLERANCE requires a finite positive tolerance.")
+    if weight not in ("count", "mass"):
+        raise ValueError("NEK_GRADIENT_AVERAGE_WEIGHT requires weight 'count' or 'mass'.")
+
+
+def _gradient_options() -> tuple[float, float, str]:
+    tolerance = float(os.environ.get("NEK_GRADIENT_AVERAGE_TOLERANCE", "1e-5"))
+    margin = float(os.environ.get("NEK_GRADIENT_AVERAGE_MARGIN", "1.0"))
+    weight = os.environ.get("NEK_GRADIENT_AVERAGE_WEIGHT", "count").strip().lower()
+    _validate_gradient_options(tolerance, weight)
+    if not np.isfinite(margin) or margin < 0:
+        raise ValueError("NEK_GRADIENT_AVERAGE_MARGIN must be finite and nonnegative.")
+    return tolerance, margin, weight
+
+
+GRADIENT_AVERAGE_TOLERANCE, GRADIENT_AVERAGE_MARGIN, GRADIENT_AVERAGE_WEIGHT = (
+    _gradient_options() if GRADIENT_AVERAGE else (None, None, None)
+)
 SURFACE_CLEAN = env_bool("NEK_SURFACE_CLEAN", True)
 SURFACE_CLEAN_TOLERANCE = float(os.environ.get("NEK_SURFACE_CLEAN_TOLERANCE", "1e-10"))
 SURFACE_SMOOTH_METHOD = os.environ.get("NEK_SURFACE_SMOOTH_METHOD", "laplacian").lower()
@@ -1134,20 +1153,15 @@ def velocity_gradient(elem) -> np.ndarray:
     cached = _VELOCITY_GRADIENTS.get(elem)
     if cached is not None:
         return cached
-    gradient = _velocity_gradient(elem)
+    gradient, _ = _gradient_and_jacobian(elem)
     _VELOCITY_GRADIENTS[elem] = gradient
     return gradient
 
 
-def _velocity_gradient(elem) -> np.ndarray:
+def _element_geometry(elem) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray], np.ndarray]:
     pos = np.asarray(elem.pos, dtype=np.float64)
-    vel = np.asarray(elem.vel, dtype=np.float64)
     if pos.ndim != 4 or pos.shape[0] != 3:
         raise ValueError("Position needs shape (3, lz, ly, lx).")
-    if vel.shape[0] < 3:
-        raise ValueError(f"The velocity array needs 3 components. This element has {vel.shape[0]}.")
-    if vel.shape[1:] != pos.shape[1:]:
-        raise ValueError("Position and velocity use different node counts on this element.")
     lz, ly, lx = pos.shape[1:]
     for count in (lx, ly, lz):
         if count < 2:
@@ -1159,42 +1173,73 @@ def _velocity_gradient(elem) -> np.ndarray:
     )
     jac = np.stack([_reference_derivatives(pos[axis], matrices) for axis in range(3)], axis=0)
     jac = np.moveaxis(jac, (0, 1), (-2, -1))
+    return matrices, jac
+
+
+def _gradient_and_jacobian(elem) -> tuple[np.ndarray, np.ndarray]:
+    matrices, jac = _element_geometry(elem)
+    vel = np.asarray(elem.vel, dtype=np.float64)
+    if vel.ndim != 4:
+        raise ValueError("Velocity needs shape (3, lz, ly, lx).")
+    if vel.shape[0] < 3:
+        raise ValueError(f"The velocity array needs 3 components. This element has {vel.shape[0]}.")
+    if vel.shape[1:] != jac.shape[:3]:
+        raise ValueError("Position and velocity use different node counts on this element.")
     inv_jac = np.linalg.inv(jac)
     reference = np.stack([_reference_derivatives(vel[axis], matrices) for axis in range(3)], axis=0)
     reference = np.moveaxis(reference, (0, 1), (-2, -1))
-    return reference @ inv_jac
+    return reference @ inv_jac, jac
 
 
 def node_mass(elem) -> np.ndarray:
-    """Return the GLL quadrature mass of each node of one element, shape (lz, ly, lx).
+    """Return the GLL mass at each node of one element, shape (lz, ly, lx)."""
+    _, jac = _element_geometry(elem)
+    return _node_mass(jac)
 
-    The mass is w_k w_j w_i |det J|, with w the GLL weights and J the Jacobian of
-    the map from the reference cube. This is Nek5000's bm1.
-    """
-    pos = np.asarray(elem.pos, dtype=np.float64)
-    lz, ly, lx = pos.shape[1:]
-    matrices = (
-        gll_differentiation_matrix(lx),
-        gll_differentiation_matrix(ly),
-        gll_differentiation_matrix(lz),
-    )
-    jac = np.stack([_reference_derivatives(pos[axis], matrices) for axis in range(3)], axis=0)
-    jac = np.moveaxis(jac, (0, 1), (-2, -1))
+
+def _node_mass(jac: np.ndarray) -> np.ndarray:
+    """Nek5000 bm1 is the tensor product of GLL weights times the local volume scale."""
+    lz, ly, lx = jac.shape[:3]
     weights = [gll_weights(n) for n in (lz, ly, lx)]
     tensor = weights[0][:, None, None] * weights[1][None, :, None] * weights[2][None, None, :]
     return tensor * np.abs(np.linalg.det(jac))
 
 
+@lru_cache(maxsize=64)
 def gll_weights(n: int) -> np.ndarray:
     """Return the Gauss-Lobatto-Legendre quadrature weights for n nodes."""
     order = n - 1
     coeff = np.zeros(n)
     coeff[-1] = 1.0
     pn = legendre.legval(gll_nodes(n), coeff)
-    return 2.0 / (order * (order + 1) * pn**2)
+    weights = 2.0 / (order * (order + 1) * pn**2)
+    weights.setflags(write=False)
+    return weights
 
 
-def average_velocity_gradients(elems, tolerance: float = 1e-5, weight: str = "count") -> dict:
+def _node_groups(elems: list, tolerance: float) -> np.ndarray:
+    """Map coincident nodes to one representative in input order."""
+    # Use physical distances. Rounding each coordinate can split neighbouring
+    # nodes across bins or merge points farther apart than the tolerance.
+    points = np.concatenate([np.asarray(elem.pos, dtype=np.float64).reshape(3, -1).T for elem in elems])
+    if not np.isfinite(points).all():
+        raise ValueError("Gradient averaging needs finite node coordinates.")
+    cloud = pv.PolyData()
+    cloud.points = points
+    locator = vtk.vtkStaticPointLocator()
+    locator.SetDataSet(cloud)
+    locator.SetTraversalOrder(locator.POINT_ORDER)
+    locator.BuildLocator()
+    group = np.empty(len(points), dtype=np.int64)
+    locator.MergePoints(tolerance, group)
+    local_groups = group.reshape(len(elems), -1)
+    if np.any(np.diff(np.sort(local_groups, axis=1), axis=1) == 0):
+        raise ValueError("Gradient averaging tolerance merges distinct nodes of the same element.")
+
+    return group
+
+
+def average_velocity_gradients(elems: Iterable, tolerance: float = 1e-5, weight: str = "count") -> dict[str, int]:
     """Replace the per-element velocity gradient by its average over shared nodes.
 
     Each element differentiates its own velocity, so the gradient jumps at a face
@@ -1202,46 +1247,45 @@ def average_velocity_gradients(elems, tolerance: float = 1e-5, weight: str = "co
     gradients of all elements in ``elems`` that hold a node at the same position
     (to ``tolerance``, absolute). With ``weight="count"`` it is the plain mean.
     With ``weight="mass"`` each element's value is weighted by its node mass
-    (``node_mass``), as Nek5000 does with dssum of bm1-weighted fields divided by
+    (``bm1``), as Nek5000 does with dssum of bm1-weighted fields divided by
     the summed bm1. The averaged gradient is continuous across faces between
     elements of ``elems``. It goes into the gradient cache, so every vortex scalar
     of these elements uses it. Elements outside ``elems`` keep the per-element
     gradient.
     """
-    if weight not in ("count", "mass"):
-        raise ValueError(f"weight must be count or mass, not {weight!r}.")
+    _validate_gradient_options(tolerance, weight)
     elems = list(elems)
     if not elems:
         return {"elements": 0, "nodes": 0, "shared_nodes": 0}
-    grads = [_velocity_gradient(elem) for elem in elems]
-    sizes = [g.shape[:3] for g in grads]
-    if len(set(sizes)) != 1:
+    shape = elems[0].pos.shape
+    if len(shape) != 4 or shape[0] != 3 or min(shape[1:]) < 2:
+        raise ValueError("Gradient averaging requires 3D elements with at least two nodes per axis.")
+    if any(elem.pos.shape != shape for elem in elems):
         raise ValueError("Gradient averaging needs the same node count in every element.")
-    pos = np.concatenate(
-        [np.moveaxis(np.asarray(elem.pos, dtype=np.float64), 0, -1).reshape(-1, 3) for elem in elems]
-    )
-    key = np.round(pos / tolerance).astype(np.int64)
-    _, inverse, counts = np.unique(key, axis=0, return_inverse=True, return_counts=True)
+
+    group = _node_groups(elems, tolerance)
+    counts = np.bincount(group)
+    shared = counts[group] > 1
+    # Accumulate only shared nodes. Interior gradients stay bit-for-bit intact.
+    indices, inverse = np.unique(group[shared], return_inverse=True)
     inverse = inverse.ravel()
-    if weight == "mass":
-        node_weights = np.concatenate([node_mass(elem).ravel() for elem in elems])
-    else:
-        node_weights = np.ones(inverse.size)
-    flat = np.concatenate([g.reshape(-1, 9) for g in grads]) * node_weights[:, None]
-    sums = np.zeros((counts.size, 9))
-    np.add.at(sums, inverse, flat)
-    totals = np.zeros(counts.size)
-    np.add.at(totals, inverse, node_weights)
-    averaged = (sums / totals[:, None])[inverse]
-    per_elem = int(np.prod(sizes[0]))
+    gradients = np.empty((len(elems), *shape[1:], 3, 3))
+    weights = np.ones((len(elems), group.size // len(elems)))
     for k, elem in enumerate(elems):
-        block = averaged[k * per_elem:(k + 1) * per_elem]
-        _VELOCITY_GRADIENTS[elem] = block.reshape(*sizes[0], 3, 3)
-    return {
-        "elements": len(elems),
-        "nodes": int(inverse.size),
-        "shared_nodes": int(np.count_nonzero(counts > 1)),
-    }
+        gradients[k], jac = _gradient_and_jacobian(elem)
+        if weight == "mass":
+            weights[k] = _node_mass(jac).ravel()
+    masses = weights.ravel()[shared]
+    if not np.isfinite(masses).all() or np.any(masses <= 0):
+        raise ValueError("Shared node masses must be finite and positive.")
+    totals = np.bincount(inverse, weights=masses)
+    values = gradients.reshape(-1, 3, 3)
+    sums = np.zeros((indices.size, 3, 3))
+    np.add.at(sums, inverse, values[shared] * (masses / totals[inverse])[:, None, None])
+    values[shared] = sums[inverse]
+    for elem, block in zip(elems, gradients, strict=True):
+        _VELOCITY_GRADIENTS[elem] = block
+    return {"elements": len(elems), "nodes": int(group.size), "shared_nodes": int(indices.size)}
 
 
 def vortex_scalar(elem, field_name: str) -> np.ndarray:
@@ -1878,6 +1922,33 @@ def render_view(
     return image_records
 
 
+def _resolve_scene_specs(scene: SceneSpec, available_fields: tuple[str, ...]):
+    """Resolve standalone and composition fields before selecting gradient regions."""
+    scene_specs = parse_iso_specs(
+        scene.iso_specs_text,
+        available_fields,
+        scene.iso_colors,
+        scene.iso_opacities,
+        allow_empty=bool(scene.compositions),
+    )
+    composition_specs = [
+        (
+            composition,
+            parse_iso_specs(
+                composition.iso_specs_text,
+                available_fields,
+                scene.iso_colors,
+                scene.iso_opacities,
+            ),
+        )
+        for composition in scene.compositions
+    ]
+    all_specs = unique_iso_specs(
+        [scene_specs] + [specs for _, specs in composition_specs]
+    )
+    return scene_specs, composition_specs, all_specs
+
+
 def render_case(case: RenderCase, scenes: tuple[SceneSpec, ...]) -> None:
     global LOGGER
 
@@ -1953,9 +2024,14 @@ def render_case(case: RenderCase, scenes: tuple[SceneSpec, ...]) -> None:
             renderable_fields=list(renderable_fields),
         )
 
+        resolved = [_resolve_scene_specs(scene, available_fields) for scene in scenes]
         gradient_average_stats = None
-        if GRADIENT_AVERAGE:
-            boxes = [scene.roi_bounds for scene in scenes]
+        boxes = [
+            scene.roi_bounds
+            for scene, (_, _, specs) in zip(scenes, resolved, strict=True)
+            if any(spec.field in VORTEX_FIELDS for spec in specs)
+        ]
+        if GRADIENT_AVERAGE and boxes:
             if any(box is None for box in boxes):
                 union = None
             else:
@@ -2010,9 +2086,9 @@ def render_case(case: RenderCase, scenes: tuple[SceneSpec, ...]) -> None:
                 "contour_compute_scalars": CONTOUR_COMPUTE_SCALARS,
                 "skip_missing_iso": SKIP_MISSING_ISO,
                 "gradient_average": GRADIENT_AVERAGE,
-                "gradient_average_tolerance": GRADIENT_AVERAGE_TOLERANCE if GRADIENT_AVERAGE else None,
-                "gradient_average_margin": GRADIENT_AVERAGE_MARGIN if GRADIENT_AVERAGE else None,
-                "gradient_average_weight": GRADIENT_AVERAGE_WEIGHT if GRADIENT_AVERAGE else None,
+                "gradient_average_tolerance": GRADIENT_AVERAGE_TOLERANCE,
+                "gradient_average_margin": GRADIENT_AVERAGE_MARGIN,
+                "gradient_average_weight": GRADIENT_AVERAGE_WEIGHT,
                 "gradient_average_stats": gradient_average_stats,
                 "surface_clean": SURFACE_CLEAN,
                 "surface_clean_tolerance": SURFACE_CLEAN_TOLERANCE,
@@ -2041,30 +2117,8 @@ def render_case(case: RenderCase, scenes: tuple[SceneSpec, ...]) -> None:
             "timings": [],
         }
 
-        for scene in scenes:
+        for scene, (scene_specs, composition_specs, all_specs) in zip(scenes, resolved, strict=True):
             with log().timed("scene_total", scene=scene.name):
-                scene_specs = parse_iso_specs(
-                    scene.iso_specs_text,
-                    available_fields,
-                    scene.iso_colors,
-                    scene.iso_opacities,
-                    allow_empty=bool(scene.compositions),
-                )
-                composition_specs = [
-                    (
-                        composition,
-                        parse_iso_specs(
-                            composition.iso_specs_text,
-                            available_fields,
-                            scene.iso_colors,
-                            scene.iso_opacities,
-                        ),
-                    )
-                    for composition in scene.compositions
-                ]
-                all_specs = unique_iso_specs(
-                    [scene_specs] + [specs for _, specs in composition_specs]
-                )
                 if not all_specs:
                     log().warning(
                         "Skipping scene because no requested fields are renderable",

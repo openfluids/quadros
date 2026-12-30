@@ -72,6 +72,30 @@ By default, render outputs are written in loco under `SNAPSHOT_PARENT/quadros` f
 
 `--check` enables an omega-R preflight gate for configs that declare `field_aliases` for `omR*`/omega fields. If the configured payload is absent, the command points the operator to rebuild the NekStab case with `ifvox = .true.` and `mks <CASE>`.
 
+### Smooth vortex fields across Nek5000 element faces
+
+Install the Nek5000 extra with `uv sync --extra nek5000`. By default, each
+element computes its own velocity gradient. To average the gradients at shared
+Gauss–Lobatto–Legendre nodes before computing vorticity, Q or lambda2, run
+
+```bash
+NEK_GRADIENT_AVERAGE=1 NEK_GRADIENT_AVERAGE_WEIGHT=mass NEK_ISO_SPECS='q=0.1' \
+  uv run --extra nek5000 quadros render sphere0.f00001
+```
+
+- `NEK_GRADIENT_AVERAGE_WEIGHT` defaults to `count` for an arithmetic mean.
+  Use `mass` to weight each contribution by the local GLL quadrature mass.
+- `NEK_GRADIENT_AVERAGE_TOLERANCE` is a positive distance in mesh coordinates
+  (default `1e-5`). Keep it smaller than the spacing between distinct nodes.
+  Matching uses position, so coincident surfaces must be physically connected.
+- `NEK_GRADIENT_AVERAGE_MARGIN` expands the bounding box of the vortex scenes
+  by a nonnegative distance on each side (default `1.0`). An unrestricted
+  vortex scene includes the full mesh.
+
+This option applies to three-dimensional elements of the same order. It leaves
+the stored velocity and pressure untouched. The snapshot manifest records
+the settings and shared-node count under `render_quality`.
+
 ## Package layout
 
 - `src/quadros/` — importable package and public CLI entrypoint.
@@ -79,7 +103,6 @@ By default, render outputs are written in loco under `SNAPSHOT_PARENT/quadros` f
 - `slurm/render_snapshots.sbatch` — generic Slurm starter template; copy it and add cluster-specific account, partition, module, or container directives as needed.
 - `tests/` — packaging and CLI smoke tests.
 - `docs/` — native-stack notes and operating guidance.
-- `PLAN.md` — source migration plan.
 
 ## Validation
 

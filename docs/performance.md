@@ -55,3 +55,16 @@ Profiling full-domain Q with mass weighting identified repeated component-wise d
 Without averaging, per-element differentiation falls inside contour extraction. In a separate 20-repeat mass-weighted Q run, resident memory after render and encoding was 457 MiB on the first measured iteration, 472 MiB on the fourth and 473 MiB on the last. Peak memory covers the Python process, excluding FFmpeg. Longer series, larger meshes, a GPU or a cluster filesystem can change these results substantially.
 
 **Environment.** Linux, Ryzen 9 9900X, 30 GiB usable RAM, EGL with Mesa 26.3.1 llvmpipe, Python 3.13.18, NumPy 2.5.1, pymech 2.0.1, PyVista 0.49.2, VTK 9.7.2, Pillow 13.0.0 and FFmpeg 9.1. The commands above set the thread limits.
+
+## Shared-node averaging memory
+
+A separate test isolated `average_velocity_gradients` without rendering. It compared the original all-component reduction with one that stores weights only for shared nodes and reduces one tensor component at a time. Each number is median peak process RSS in MiB across three fresh Linux processes, including the mesh, VTK and the gradient cache.
+
+| Mesh | Weight | All components | One component at a time |
+| --- | --- | ---: | ---: |
+| Cavity, 1,000 elements | Count | 320.0 | 298.5 |
+| Cavity, 1,000 elements | Mass | 319.3 | 298.2 |
+| Cartesian, 8,000 elements | Count | 668.8 | 476.9 |
+| Cartesian, 8,000 elements | Mass | 668.4 | 476.6 |
+
+The Cartesian mesh used 20 × 20 × 20 unit cubes with 6³ GLL nodes each, or 1,728,000 nodes counting shared copies. Both meshes used a matching tolerance of 0.00001. For each mesh and weight, the cached gradients matched byte for byte.

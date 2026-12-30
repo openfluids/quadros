@@ -220,25 +220,29 @@ def average_velocity_gradients(
         raise ValueError("Gradient averaging needs the same node count in every element.")
 
     group = _node_groups(elems, tolerance)
-    counts = np.bincount(group)
-    shared = counts[group] > 1
-    # Accumulate only shared nodes. Interior gradients stay bit-for-bit intact.
-    indices, inverse = np.unique(group[shared], return_inverse=True)
-    inverse = inverse.ravel()
+    shared = np.bincount(group)[group] > 1
+    inverse = np.unique(group[shared], return_inverse=True)[1].ravel()
+    del group
+    shared_by_element = shared.reshape(len(elems), -1)
     gradients = np.empty((len(elems), *shape[1:], 3, 3))
-    weights = np.ones((len(elems), group.size // len(elems)))
+    masses = np.ones(inverse.size)
+    offset = 0
     for k, elem in enumerate(elems):
         gradients[k], jac = _gradient_and_jacobian(elem)
         if weight == "mass":
-            weights[k] = _node_mass(jac).ravel()
-    masses = weights.ravel()[shared]
+            local = _node_mass(jac).ravel()[shared_by_element[k]]
+            masses[offset : offset + local.size] = local
+            offset += local.size
     if not np.isfinite(masses).all() or np.any(masses <= 0):
         raise ValueError("Shared node masses must be finite and positive.")
     totals = np.bincount(inverse, weights=masses)
-    values = gradients.reshape(-1, 3, 3)
-    sums = np.zeros((indices.size, 3, 3))
-    np.add.at(sums, inverse, values[shared] * (masses / totals[inverse])[:, None, None])
-    values[shared] = sums[inverse]
+    masses /= totals[inverse]
+
+    # Reduce each component in input order to avoid copying the full shared tensor.
+    rows = np.flatnonzero(shared)
+    for component in gradients.reshape(-1, 9).T:
+        sums = np.bincount(inverse, weights=component[rows] * masses)
+        component[rows] = sums[inverse]
     for elem, block in zip(elems, gradients, strict=True):
         cache[elem] = block
-    return {"elements": len(elems), "nodes": int(group.size), "shared_nodes": int(indices.size)}
+    return {"elements": len(elems), "nodes": int(shared.size), "shared_nodes": int(totals.size)}

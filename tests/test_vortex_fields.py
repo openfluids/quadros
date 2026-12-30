@@ -263,6 +263,30 @@ def test_mass_weighted_average_on_a_shared_face() -> None:
     np.testing.assert_allclose(gr[..., -1, 1, 0], 3.0, atol=1e-10)
 
 
+@pytest.mark.parametrize("weight", ["count", "mass"])
+def test_gradient_average_at_a_four_element_edge(weight: str) -> None:
+    """Four boxes meet at x=y=1. The right boxes have double the width."""
+    elems: list[_Elem] = []
+    edges = []
+    for y in (0, 1):
+        for x in (0, 1):
+            elem = _box_element(4, x, _linear_velocity, length=1 + x)
+            elem.pos[1] += y
+            elem.vel *= len(elems) + 1
+            elems.append(elem)
+            edges.append((slice(None), y - 1, x - 1))
+    original = [velocity_gradient(elem) for elem in elems]
+    masses = np.array([1, 2, 1, 2] if weight == "mass" else [1] * 4)
+    expected = sum(g[edge] * w for g, edge, w in zip(original, edges, masses / masses.sum(), strict=True))
+
+    cache: GradientCache = {}
+    average_velocity_gradients(elems, cache=cache, weight=weight)
+    for elem, edge, before in zip(elems, edges, original, strict=True):
+        result = velocity_gradient(elem, cache)
+        np.testing.assert_allclose(result[edge], expected, rtol=1e-12, atol=1e-12)
+        np.testing.assert_array_equal(result[:, 1:3, 1:3], before[:, 1:3, 1:3])
+
+
 @pytest.mark.parametrize("offset, expected", [(6e-6, 16), (1.1e-5, 0)])
 def test_gradient_average_uses_physical_distance(offset: float, expected: int) -> None:
     """Two close faces can fall in different rounding bins."""

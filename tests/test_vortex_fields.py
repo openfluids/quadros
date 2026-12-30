@@ -14,6 +14,7 @@ from quadros.fields import renderable_field_names, scalar_values
 from quadros.gradients import (
     GradientCache,
     GradientOptions,
+    SnapshotArray,
     average_velocity_gradients,
     gll_nodes,
     node_mass,
@@ -21,11 +22,16 @@ from quadros.gradients import (
 )
 from quadros.surfaces import extract_isosurfaces_for_field
 
+_Array = NDArray[np.float64]
+_Velocity = Callable[[_Array, _Array, _Array], tuple[_Array, _Array, _Array]]
+_CurvedVelocity = Callable[[_Array, _Array, _Array, _Array, _Array, _Array], tuple[_Array, _Array, _Array]]
+
 
 class _Elem:
-    def __init__(self, pos: np.ndarray, vel: np.ndarray) -> None:
+    def __init__(self, pos: _Array, vel: _Array) -> None:
         self.pos = pos
         self.vel = vel
+        self.pres = self.temp = self.scal = np.empty((0, *pos.shape[1:]))
 
 
 class _Field:
@@ -33,7 +39,7 @@ class _Field:
         self.elem = [elem]
 
 
-def _curved_geometry(lx: int, ly: int, lz: int):
+def _curved_geometry(lx: int, ly: int, lz: int) -> tuple[_Array, _Array, _Array, _Array, _Array, _Array]:
     """Sample one curved hex at Gauss-Lobatto-Legendre nodes.
 
     The map is quadratic, so a grid of order 2 or higher resolves it.
@@ -51,14 +57,14 @@ def _curved_geometry(lx: int, ly: int, lz: int):
     return r3, s3, t3, x, y, z
 
 
-def _element(lx: int, ly: int, lz: int, velocity) -> _Elem:
+def _element(lx: int, ly: int, lz: int, velocity: _CurvedVelocity) -> _Elem:
     r3, s3, t3, x, y, z = _curved_geometry(lx, ly, lz)
     pos = np.stack((x, y, z), axis=0)
     vel = np.stack(velocity(r3, s3, t3, x, y, z), axis=0)
     return _Elem(pos, vel)
 
 
-def _assert_close(got: np.ndarray, expected: float, rtol: float = 1e-10) -> None:
+def _assert_close(got: SnapshotArray, expected: float, rtol: float = 1e-10) -> None:
     np.testing.assert_allclose(got, expected, rtol=rtol, atol=1e-12)
 
 
@@ -124,7 +130,7 @@ def test_polynomial_gradient_is_spectrally_exact() -> None:
     """
     nodes = gll_nodes(5)
     closed_form = np.array([-1.0, -np.sqrt(3.0 / 7.0), 0.0, np.sqrt(3.0 / 7.0), 1.0])
-    np.testing.assert_allclose(nodes, closed_form, atol=1e-12)
+    np.testing.assert_allclose(nodes, closed_form, rtol=0, atol=1e-12)
 
     lx, ly, lz = 5, 6, 4
     nr, ns, nt = lx - 1, ly - 1, lz - 1
@@ -181,11 +187,8 @@ def test_q_isosurface_reaches_scalar_values() -> None:
     settings = Settings()
     scene = scene_from_dict({"roi": "none", "surface_smooth_method": "none"}, settings)
     _surfaces, stats = extract_isosurfaces_for_field(_Field(elem), list(specs), scene, settings)
-    assert stats[specs[0]]["points"] > 0
-
-
-_Array = NDArray[np.float64]
-_Velocity = Callable[[_Array, _Array, _Array], tuple[_Array, _Array, _Array]]
+    points = stats[specs[0]]["points"]
+    assert isinstance(points, int) and points > 0
 
 
 def _box_element(n: int, x0: float, velocity: _Velocity, length: float = 1.0) -> _Elem:
@@ -197,6 +200,16 @@ def _box_element(n: int, x0: float, velocity: _Velocity, length: float = 1.0) ->
 
 def _linear_velocity(x: _Array, y: _Array, z: _Array) -> tuple[_Array, _Array, _Array]:
     return 0.3 * x + 0.1 * y, -0.2 * y + 0.4 * z, 0.5 * x - 0.1 * z
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf])
+def test_invalid_coordinates_rejected_before_gradient(bad: float) -> None:
+    elem = _box_element(4, 0.0, _linear_velocity)
+    elem.pos[0, 0, 0, 0] = bad
+    cache: GradientCache = {}
+    with pytest.raises(ValueError, match="non-finite coordinates"):
+        velocity_gradient(elem, cache)
+    assert not cache
 
 
 def test_gradient_average_keeps_a_continuous_gradient() -> None:
@@ -222,17 +235,17 @@ def test_gradient_average_takes_the_mean_on_a_shared_face() -> None:
     cache: GradientCache = {}
     average_velocity_gradients([left, right], cache=cache)
     gl, gr = velocity_gradient(left, cache), velocity_gradient(right, cache)
-    np.testing.assert_allclose(gl[..., -1, 1, 0], 2.0, atol=1e-10)
-    np.testing.assert_allclose(gr[..., 0, 1, 0], 2.0, atol=1e-10)
-    np.testing.assert_allclose(gl[..., 0, 1, 0], 1.0, atol=1e-10)
-    np.testing.assert_allclose(gr[..., -1, 1, 0], 3.0, atol=1e-10)
-    np.testing.assert_allclose(gl[..., -1, 0, 0], 2.0, atol=1e-10)
+    np.testing.assert_allclose(gl[..., -1, 1, 0], 2.0, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(gr[..., 0, 1, 0], 2.0, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(gl[..., 0, 1, 0], 1.0, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(gr[..., -1, 1, 0], 3.0, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(gl[..., -1, 0, 0], 2.0, rtol=0, atol=1e-10)
 
 
 def test_node_mass_sums_to_the_element_volume() -> None:
     """The node masses of a 2 x 1 x 1 box sum to 2."""
     elem = _box_element(6, 0.0, lambda x, y, z: (x, y, z), length=2.0)
-    np.testing.assert_allclose(node_mass(elem).sum(), 2.0, rtol=1e-12)
+    np.testing.assert_allclose(node_mass(elem).sum(), 2.0, rtol=1e-12, atol=0)
 
 
 def test_mass_weighted_average_keeps_a_continuous_gradient() -> None:
@@ -257,10 +270,10 @@ def test_mass_weighted_average_on_a_shared_face() -> None:
     cache: GradientCache = {}
     average_velocity_gradients([left, right], cache=cache, weight="mass")
     gl, gr = velocity_gradient(left, cache), velocity_gradient(right, cache)
-    np.testing.assert_allclose(gl[..., -1, 1, 0], 7.0 / 3.0, atol=1e-10)
-    np.testing.assert_allclose(gr[..., 0, 1, 0], 7.0 / 3.0, atol=1e-10)
-    np.testing.assert_allclose(gl[..., 0, 1, 0], 1.0, atol=1e-10)
-    np.testing.assert_allclose(gr[..., -1, 1, 0], 3.0, atol=1e-10)
+    np.testing.assert_allclose(gl[..., -1, 1, 0], 7.0 / 3.0, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(gr[..., 0, 1, 0], 7.0 / 3.0, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(gl[..., 0, 1, 0], 1.0, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(gr[..., -1, 1, 0], 3.0, rtol=0, atol=1e-10)
 
 
 @pytest.mark.parametrize("weight", ["count", "mass"])
@@ -284,7 +297,7 @@ def test_gradient_average_at_a_four_element_edge(weight: str) -> None:
     for elem, edge, before in zip(elems, edges, original, strict=True):
         result = velocity_gradient(elem, cache)
         np.testing.assert_allclose(result[edge], expected, rtol=1e-12, atol=1e-12)
-        np.testing.assert_array_equal(result[:, 1:3, 1:3], before[:, 1:3, 1:3])
+        np.testing.assert_allclose(result[:, 1:3, 1:3], before[:, 1:3, 1:3], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("offset, expected", [(6e-6, 16), (1.1e-5, 0)])
@@ -295,8 +308,8 @@ def test_gradient_average_uses_physical_distance(offset: float, expected: int) -
     cache: GradientCache = {}
     stats = average_velocity_gradients([left, right], cache=cache, tolerance=1e-5)
     assert stats == {"elements": 2, "nodes": 128, "shared_nodes": expected}
-    np.testing.assert_allclose(scalar_values(left, "omz", cache)[..., -1], 2 if expected else 1, rtol=1e-12)
-    np.testing.assert_allclose(scalar_values(right, "omz", cache)[..., 0], 2 if expected else 3, rtol=1e-12)
+    np.testing.assert_allclose(scalar_values(left, "omz", cache)[..., -1], 2 if expected else 1, rtol=1e-12, atol=0)
+    np.testing.assert_allclose(scalar_values(right, "omz", cache)[..., 0], 2 if expected else 3, rtol=1e-12, atol=0)
 
 
 @pytest.mark.parametrize("tolerance", [0.0, -1.0, np.inf, np.nan])

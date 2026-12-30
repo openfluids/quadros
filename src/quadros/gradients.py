@@ -12,20 +12,21 @@ from numpy.polynomial import legendre
 from numpy.typing import NDArray
 
 _FloatArray = NDArray[np.float64]
+SnapshotArray = NDArray[np.float32] | _FloatArray
 
 
-class _Element(Protocol):
+class VelocityElement(Protocol):
     """The geometry and velocity arrays used from a Nek element."""
 
     @property
-    def pos(self) -> NDArray[np.float32] | _FloatArray: ...
+    def pos(self) -> SnapshotArray: ...
 
     @property
-    def vel(self) -> NDArray[np.float32] | _FloatArray: ...
+    def vel(self) -> SnapshotArray: ...
 
 
 # One cache per snapshot. It also holds shared-node averages when enabled.
-GradientCache = dict[_Element, _FloatArray]
+GradientCache = dict[VelocityElement, _FloatArray]
 
 
 @dataclass(frozen=True)
@@ -101,7 +102,7 @@ def _reference_derivatives(
     return np.stack((dr, ds, dt), axis=1).transpose(2, 3, 4, 0, 1)
 
 
-def velocity_gradient(elem: _Element, cache: GradientCache | None = None) -> _FloatArray:
+def velocity_gradient(elem: VelocityElement, cache: GradientCache | None = None) -> _FloatArray:
     """Return the velocity gradient at the nodes of one element.
 
     In the (lz, ly, lx, 3, 3) result, [..., i, j] is the derivative of
@@ -116,8 +117,14 @@ def velocity_gradient(elem: _Element, cache: GradientCache | None = None) -> _Fl
     return gradient
 
 
-def _element_geometry(elem: _Element) -> tuple[tuple[_FloatArray, _FloatArray, _FloatArray], _FloatArray]:
-    pos = np.asarray(elem.pos, dtype=np.float64)
+def checked_positions(elem: VelocityElement) -> SnapshotArray:
+    if not np.isfinite(elem.pos).all():
+        raise ValueError("Element contains non-finite coordinates.")
+    return elem.pos
+
+
+def _element_geometry(elem: VelocityElement) -> tuple[tuple[_FloatArray, _FloatArray, _FloatArray], _FloatArray]:
+    pos = np.asarray(checked_positions(elem), dtype=np.float64)
     if pos.ndim != 4 or pos.shape[0] != 3:
         raise ValueError("Position needs shape (3, lz, ly, lx).")
     lz, ly, lx = pos.shape[1:]
@@ -132,7 +139,7 @@ def _element_geometry(elem: _Element) -> tuple[tuple[_FloatArray, _FloatArray, _
     return matrices, _reference_derivatives(pos, matrices)
 
 
-def _gradient_and_jacobian(elem: _Element) -> tuple[_FloatArray, _FloatArray]:
+def _gradient_and_jacobian(elem: VelocityElement) -> tuple[_FloatArray, _FloatArray]:
     matrices, jac = _element_geometry(elem)
     vel = np.asarray(elem.vel, dtype=np.float64)
     if vel.ndim != 4:
@@ -145,7 +152,7 @@ def _gradient_and_jacobian(elem: _Element) -> tuple[_FloatArray, _FloatArray]:
     return _reference_derivatives(vel[:3], matrices) @ inv_jac, jac
 
 
-def node_mass(elem: _Element) -> _FloatArray:
+def node_mass(elem: VelocityElement) -> _FloatArray:
     """Return the GLL mass at each node of one element, shape (lz, ly, lx)."""
     _, jac = _element_geometry(elem)
     return _node_mass(jac)
@@ -156,7 +163,8 @@ def _node_mass(jac: _FloatArray) -> _FloatArray:
     lz, ly, lx = jac.shape[:3]
     weights = [gll_weights(n) for n in (lz, ly, lx)]
     tensor = weights[0][:, None, None] * weights[1][None, :, None] * weights[2][None, None, :]
-    return tensor * np.abs(np.linalg.det(jac))
+    mass: _FloatArray = tensor * np.abs(np.linalg.det(jac))
+    return mass
 
 
 @lru_cache(maxsize=64)
@@ -171,7 +179,7 @@ def gll_weights(n: int) -> _FloatArray:
     return weights
 
 
-def _node_groups(elems: list[_Element], tolerance: float) -> NDArray[np.int64]:
+def _node_groups(elems: list[VelocityElement], tolerance: float) -> NDArray[np.int64]:
     """Map coincident nodes to one representative in input order."""
     import pyvista as pv
     import vtk
@@ -197,7 +205,7 @@ def _node_groups(elems: list[_Element], tolerance: float) -> NDArray[np.int64]:
 
 
 def average_velocity_gradients(
-    elems: Iterable[_Element], tolerance: float = 1e-5, weight: str = "count", *, cache: GradientCache
+    elems: Iterable[VelocityElement], tolerance: float = 1e-5, weight: str = "count", *, cache: GradientCache
 ) -> dict[str, int]:
     """Average velocity gradients at shared GLL nodes.
 

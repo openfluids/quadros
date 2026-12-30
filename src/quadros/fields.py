@@ -5,11 +5,12 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
+from numpy.typing import NDArray
 
-from .gradients import GradientCache, velocity_gradient
+from .gradients import GradientCache, SnapshotArray, VelocityElement, velocity_gradient
 from .nek import read_header
 from .validation import read_object
 
@@ -165,7 +166,10 @@ def check_aliases(snapshot: Path, aliases: Mapping[str, str], names: tuple[str, 
 def assert_expected_fields(snapshot: Path, config: Path | None) -> None:
     if config is not None:
         data = read_object(config)
-        check_aliases(snapshot, data.get("field_aliases", {}))
+        aliases = data.get("field_aliases", {})
+        if not isinstance(aliases, dict):
+            raise ValueError("field_aliases must be a JSON object.")
+        check_aliases(snapshot, aliases)
 
 
 def available_field_codes(snapshot: Path) -> dict[str, int]:
@@ -176,7 +180,18 @@ def available_field_codes(snapshot: Path) -> dict[str, int]:
     return {name: count for name, count in result.items() if count}
 
 
-def vortex_scalar(elem, field_name: str, cache: GradientCache | None = None) -> np.ndarray:
+class FieldElement(VelocityElement, Protocol):
+    @property
+    def pres(self) -> SnapshotArray: ...
+
+    @property
+    def temp(self) -> SnapshotArray: ...
+
+    @property
+    def scal(self) -> SnapshotArray: ...
+
+
+def vortex_scalar(elem: VelocityElement, field_name: str, cache: GradientCache | None = None) -> NDArray[np.float64]:
     """Return one vortex scalar on an element.
 
     omx, omy and omz are the vorticity components.
@@ -207,21 +222,21 @@ def vortex_scalar(elem, field_name: str, cache: GradientCache | None = None) -> 
     raise ValueError(f"unsupported vortex field {field_name!r}")
 
 
-def scalar_values(elem, field_name: str, cache: GradientCache | None = None) -> np.ndarray:
+def scalar_values(elem: FieldElement, field_name: str, cache: GradientCache | None = None) -> SnapshotArray:
     name = canonical_field_name(field_name)
     if name in _VELOCITY:
-        return elem.vel[_VELOCITY.index(name)]
+        return elem.vel[_VELOCITY.index(name), ...]
     if name == "p":
-        return elem.pres[0]
+        return elem.pres[0, ...]
     if name == "temp":
-        return elem.temp[0]
+        return elem.temp[0, ...]
     if name.startswith("scal") and name[4:].isdigit():
         index = int(name[4:])
         if index >= len(elem.scal):
             raise ValueError(f"Scalar {field_name!r} unavailable. This element has {len(elem.scal)} scalars.")
-        return elem.scal[index]
+        return elem.scal[index, ...]
     if name == "speed":
-        return np.sqrt(elem.vel[0] ** 2 + elem.vel[1] ** 2 + elem.vel[2] ** 2)
+        return np.sqrt(elem.vel[0, ...] ** 2 + elem.vel[1, ...] ** 2 + elem.vel[2, ...] ** 2)
     if name in VORTEX_FIELDS:
         return vortex_scalar(elem, name, cache)
     raise ValueError(f"Unsupported field {field_name!r}")

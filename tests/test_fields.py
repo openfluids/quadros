@@ -3,12 +3,13 @@
 import json
 import sys
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import pytest
 import pyvista as pv
 
-from quadros.config import parse_iso_specs
+from quadros.config import Settings, parse_iso_specs, scene_from_dict
 from quadros.fields import (
     assert_expected_fields,
     available_field_codes,
@@ -20,6 +21,7 @@ from quadros.fields import (
     scalar_values,
 )
 from quadros.nek import is_nek_format, read_header, read_snapshot
+from quadros.surfaces import extract_isosurfaces_for_field
 
 
 def test_scalar_names_in_header_and_arrays(nek_case: Path) -> None:
@@ -38,6 +40,28 @@ def test_scalar_names_in_header_and_arrays(nek_case: Path) -> None:
         scalar_values(elem, "s03")
     with pytest.raises(ValueError, match="s01"):
         canonical_field_name("s00")
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+def test_contour_rejects_nonfinite_pressure(nek_case: Path, bad: float) -> None:
+    data = read_snapshot(nek_case / "cube0.f00001")
+    data.elem[0].pres[0, 0, 0, 0] = bad
+    settings = Settings(skip_missing_iso=True)
+    scene = scene_from_dict({"roi": "none"}, settings)
+    specs = parse_iso_specs("p=0", ("p",))
+    with pytest.raises(ValueError, match="Field 'p' contains non-finite values"):
+        extract_isosurfaces_for_field(data, list(specs), scene, settings)
+
+
+@pytest.mark.parametrize("roi", ["none", "2,3,2,3,2,3"])
+def test_invalid_coordinates_fail_before_roi_filtering(nek_case: Path, roi: str) -> None:
+    data = read_snapshot(nek_case / "cube0.f00001")
+    data.elem[0].pos[1, 0, 0, 0] = np.nan
+    settings = Settings(skip_missing_iso=True)
+    scene = scene_from_dict({"roi": roi}, settings)
+    specs = parse_iso_specs("p=0", ("p",))
+    with pytest.raises(ValueError, match="non-finite coordinates"):
+        extract_isosurfaces_for_field(data, list(specs), scene, settings)
 
 
 def test_pressure_only_snapshot_does_not_expose_zero_velocity(tmp_path: Path) -> None:
@@ -72,9 +96,9 @@ def test_temperature_and_passive_scalars_are_distinct() -> None:
         ["s01"],
     ],
 )
-def test_invalid_or_ambiguous_aliases(aliases) -> None:
+def test_invalid_or_ambiguous_aliases(aliases: dict[str, str | int] | list[str]) -> None:
     with pytest.raises(ValueError, match="alias"):
-        parse_iso_specs("omR=0", ("u", "v", "w", "scal0", "scal1"), aliases=aliases)
+        parse_iso_specs("omR=0", ("u", "v", "w", "scal0", "scal1"), aliases=cast(dict[str, str], aliases))
 
 
 def test_alias_missing_before_or_during_render(nek_case: Path) -> None:
@@ -135,8 +159,8 @@ def test_checked_alias_render_and_composition(nek_case: Path, monkeypatch: pytes
     contours = {c["requested_field"]: c for c in manifest["isocontours"]}
     assert contours["omR"]["field"] == "scal0"
     assert contours["s02"]["field"] == "scal1"
-    assert contours["omR"]["bounds"] == pytest.approx([0.25, 0.25, -1, 1, -1, 1])
-    assert contours["s02"]["bounds"] == pytest.approx([-1, 1, 0.25, 0.25, -1, 1])
+    assert contours["omR"]["bounds"] == pytest.approx([0.25, 0.25, -1, 1, -1, 1], rel=1e-6, abs=1e-12)
+    assert contours["s02"]["bounds"] == pytest.approx([-1, 1, 0.25, 0.25, -1, 1], rel=1e-6, abs=1e-12)
     assert len(manifest["images"]) == 2
     composition = next(image for image in manifest["images"] if image["composition_name"] == "pair")
     assert [layer["field"] for layer in composition["layers"]] == ["scal0", "scal1"]
@@ -170,6 +194,6 @@ def test_checked_cli_alias_matches_direct_scalar(nek_case: Path, capsys: pytest.
     assert "ifvox" in capsys.readouterr().err
 
 
-def test_double_digit_scalar_migration():
+def test_double_digit_scalar_migration() -> None:
     assert canonical_field_name("s10") == "scal9"
     assert canonical_field_name("scal10") == "scal10"

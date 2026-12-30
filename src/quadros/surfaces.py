@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import asdict
 from typing import TYPE_CHECKING
 
@@ -9,29 +10,33 @@ import numpy as np
 import pyvista as pv
 import vtk
 
-from .fields import scalar_values
-from .gradients import GradientCache
+from .fields import FieldElement, scalar_values
+from .gradients import GradientCache, SnapshotArray, VelocityElement, checked_positions
 
 if TYPE_CHECKING:
-    from .config import IsoSpec, SceneSpec, Settings
+    from pymech.core import HexaData
+
+    from .config import IsoSpec, SceneSpec
+    from .settings import Settings
 
 
-def structured_grid_from_elem(elem, scalars, field_name: str):
+def structured_grid_from_elem(elem: FieldElement, scalars: SnapshotArray, field_name: str) -> pv.StructuredGrid:
     grid = pv.StructuredGrid(elem.pos[0], elem.pos[1], elem.pos[2])
     grid.point_data[field_name] = scalars.ravel(order="F")
     return grid
 
 
-def append_polydata(pieces):
+def append_polydata(pieces: Iterable[pv.PolyData]) -> pv.PolyData:
     append = vtk.vtkAppendPolyData()
     for piece in pieces:
         if piece.n_points > 0:
             append.AddInputData(piece)
     append.Update()
-    return pv.wrap(append.GetOutput())
+    merged: pv.PolyData = pv.wrap(append.GetOutput())
+    return merged
 
 
-def postprocess_surface(surface, scene: SceneSpec, settings: Settings):
+def postprocess_surface(surface: pv.PolyData, scene: SceneSpec, settings: Settings) -> pv.PolyData:
     if settings.surface.surface_clean and surface.n_points > 0:
         surface = surface.clean(
             point_merging=True,
@@ -70,37 +75,41 @@ def postprocess_surface(surface, scene: SceneSpec, settings: Settings):
     return surface
 
 
-def elem_intersects_roi(elem, bounds) -> bool:
+def elem_intersects_roi(elem: VelocityElement, bounds: tuple[float, ...] | None) -> bool:
+    pos = checked_positions(elem)
     if bounds is None:
         return True
 
     xmin, xmax, ymin, ymax, zmin, zmax = bounds
-    exmin = float(np.nanmin(elem.pos[0]))
-    exmax = float(np.nanmax(elem.pos[0]))
-    eymin = float(np.nanmin(elem.pos[1]))
-    eymax = float(np.nanmax(elem.pos[1]))
-    ezmin = float(np.nanmin(elem.pos[2]))
-    ezmax = float(np.nanmax(elem.pos[2]))
+    exmin = float(np.min(pos[0]))
+    exmax = float(np.max(pos[0]))
+    eymin = float(np.min(pos[1]))
+    eymax = float(np.max(pos[1]))
+    ezmin = float(np.min(pos[2]))
+    ezmax = float(np.max(pos[2]))
     return not (exmax < xmin or exmin > xmax or eymax < ymin or eymin > ymax or ezmax < zmin or ezmin > zmax)
 
 
 def extract_isosurfaces_for_field(
-    field, specs: list[IsoSpec], scene: SceneSpec, settings: Settings, *, cache: GradientCache | None = None
-):
+    field: HexaData, specs: list[IsoSpec], scene: SceneSpec, settings: Settings, *, cache: GradientCache | None = None
+) -> tuple[dict[IsoSpec, pv.PolyData], dict[IsoSpec, dict[str, object]]]:
     field_name = specs[0].field
     bounds = scene.roi_bounds
     pieces_by_spec: dict[IsoSpec, list[pv.PolyData]] = {spec: [] for spec in specs}
     candidates_by_spec = {spec: 0 for spec in specs}
     roi_elements = 0
 
+    elem: FieldElement
     for elem in field.elem:
         if not elem_intersects_roi(elem, bounds):
             continue
         roi_elements += 1
 
         values = scalar_values(elem, field_name, cache)
-        vmin = float(np.nanmin(values))
-        vmax = float(np.nanmax(values))
+        if not np.isfinite(values).all():
+            raise ValueError(f"Field {field_name!r} contains non-finite values.")
+        vmin = float(np.min(values))
+        vmax = float(np.max(values))
         active_specs = [spec for spec in specs if vmin <= spec.value <= vmax]
         if not active_specs:
             continue

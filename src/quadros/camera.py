@@ -98,20 +98,23 @@ def pyvista_camera_position_tuple(raw: object) -> tuple[Vector, Vector, Vector]:
 
 
 def camera_view_spec(raw: Mapping[str, object]) -> CameraView:
-    pyvista_camera_position = raw.get("pyvista_camera_position", raw.get("camera_position"))
+    def first(*keys: str, default: object = None) -> object:
+        return next((raw[key] for key in keys if raw.get(key) is not None), default)
+
+    pyvista_camera_position = first("pyvista_camera_position", "camera_position")
     if pyvista_camera_position is not None:
         position, focal_point, view_up = pyvista_camera_position_tuple(pyvista_camera_position)
     else:
-        position = _vector(raw.get("position", raw.get("CameraPosition")))
-        focal_point = _vector(raw.get("focal_point", raw.get("CameraFocalPoint", raw.get("focalPoint"))))
-        view_up = _vector(raw.get("view_up", raw.get("CameraViewUp", raw.get("viewUp", (0, 1, 0)))))
+        position = _vector(first("position", "CameraPosition"))
+        focal_point = _vector(first("focal_point", "CameraFocalPoint", "focalPoint"))
+        view_up = _vector(first("view_up", "CameraViewUp", "viewUp", default=(0, 1, 0)))
     camera: Camera = {
         "position": position,
         "focal_point": focal_point,
         "view_up": view_up,
     }
     for key, alias in (("parallel_scale", "CameraParallelScale"), ("view_angle", "CameraViewAngle"), ("zoom", "zoom")):
-        value = raw.get(key, raw.get(alias))
+        value = first(key, alias)
         if value is None:
             continue
         number = finite_number(value)
@@ -125,7 +128,7 @@ def camera_view_spec(raw: Mapping[str, object]) -> CameraView:
             camera["view_angle"] = number
         else:
             camera["zoom"] = number
-    projection = raw.get("parallel_projection", raw.get("CameraParallelProjection"))
+    projection = first("parallel_projection", "CameraParallelProjection")
     if projection is not None:
         camera["parallel_projection"] = boolean(projection)
     if raw.get("apply_scene_zoom") is not None:

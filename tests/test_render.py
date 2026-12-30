@@ -251,10 +251,11 @@ def test_failed_screenshot_closes_plotter(nek_case: Path, monkeypatch: pytest.Mo
     assert not list(nek_case.rglob("*.png"))
 
 
-def test_recursive_glob_includes_nested_snapshots(nek_case: Path) -> None:
+@pytest.mark.parametrize("pattern", ["**/cube0.f*", "**/**/cube0.f*"])
+def test_recursive_glob_includes_nested_snapshots(nek_case: Path, pattern: str) -> None:
     nested = nek_case / "set" / "run"
     nested.mkdir(parents=True)
     (nek_case / "cube0.f00002").rename(nested / "cube0.f00002")
     out = nek_case / "out"
-    assert main(["render", str(nek_case / "**/cube0.f*"), "--config", str(scene(nek_case)), "--out", str(out)]) == 0
+    assert main(["render", str(nek_case / pattern), "--config", str(scene(nek_case)), "--out", str(out)]) == 0
     assert {image["istep"] for image in verified_images(out)} == {1, 2}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import json
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -299,3 +300,17 @@ def test_read_only_archive_without_lock(tmp_path: Path, monkeypatch: pytest.Monk
     (tmp_path / ".quadros.lock").touch()
     with pytest.raises(OSError):
         verified_images(tmp_path)
+
+
+def test_concurrent_readers_follow_platform_locking(tmp_path: Path) -> None:
+    from quadros.manifests import verified_manifest
+
+    with RenderRun(tmp_path, [A]) as run:
+        _render(run)
+    with verified_manifest(tmp_path) as (images, _):
+        if sys.platform == "win32":
+            with pytest.raises(ValueError, match="output busy"):
+                verified_images(tmp_path)
+        else:
+            assert verified_images(tmp_path) == images
+    assert verified_images(tmp_path) == images

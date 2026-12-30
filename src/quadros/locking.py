@@ -16,7 +16,8 @@ def output_lock(root: Path, *, reader: bool = False) -> IO[bytes]:
             import msvcrt
 
             stream.seek(0)
-            msvcrt.locking(stream.fileno(), msvcrt.LK_NBRLCK if reader else msvcrt.LK_NBLCK, 1)
+            # Both CRT lock modes are exclusive. Serialize readers on Windows.
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
 
@@ -25,6 +26,8 @@ def output_lock(root: Path, *, reader: bool = False) -> IO[bytes]:
     except OSError as exc:
         stream.close()
         if reader:
-            raise ValueError(f"{root}: incomplete render, publication in progress") from exc
+            raise ValueError(
+                f"{root}: output busy, verification incomplete. Retry after the active operation."
+            ) from exc
         raise ValueError(f"Another render or reader owns {root}") from exc
     return stream

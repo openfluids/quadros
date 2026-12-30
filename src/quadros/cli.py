@@ -63,7 +63,7 @@ def cmd_render(args: argparse.Namespace) -> int:
         snapshots = (
             [Path(raw)]
             if Path(raw).exists() or not glob.has_magic(raw)
-            else sorted(map(Path, glob.glob(raw, recursive=True)))
+            else sorted({Path(match) for match in glob.iglob(raw, recursive=True)})
         )
         parent = snapshots[0].parent if snapshots else Path(raw).parent
         if not args.out and (glob.has_magic(str(parent)) or any(p.parent != parent for p in snapshots)):

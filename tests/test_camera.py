@@ -81,3 +81,23 @@ def test_camera_rejects_nearly_parallel_up_at_any_scale(scale: float) -> None:
         register_camera_views({"camera_views": {"flat": camera}})
     camera["view_up"] = [0, scale, 0]
     assert "valid" in register_camera_views({"camera_views": {"valid": camera}})
+
+
+def test_null_camera_properties_fall_back_to_paraview_aliases() -> None:
+    raw = {
+        "position": None,
+        "CameraPosition": [2, 3, 4],
+        "CameraFocalPoint": [0, 0, 0],
+        "parallel_scale": None,
+        "CameraParallelScale": 2.5,
+        "view_angle": None,
+        "CameraViewAngle": 45,
+        "parallel_projection": None,
+        "CameraParallelProjection": True,
+    }
+    _, camera = register_camera_views({"camera_views": {"view": raw}})["view"]
+    assert camera["parallel_scale"] == pytest.approx(2.5, abs=1e-12, rel=1e-12)
+    assert camera["view_angle"] == pytest.approx(45, abs=1e-12, rel=1e-12)
+    assert camera["parallel_projection"] is True
+    raw["parallel_projection"] = False
+    assert register_camera_views({"camera_views": {"view": raw}})["view"][1]["parallel_projection"] is False

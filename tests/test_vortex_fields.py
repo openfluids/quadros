@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
 import pytest
+from numpy.typing import NDArray
 
 from quadros import _legacy_render_nek_isosurface_views as renderer
 from quadros._legacy_render_nek_isosurface_views import (
@@ -199,29 +201,37 @@ def test_q_isosurface_reaches_scalar_values(monkeypatch) -> None:
     assert stats[specs[0]]["points"] > 0
 
 
-def _box_element(n: int, x0: float, velocity, length: float = 1.0) -> _Elem:
+_Array = NDArray[np.float64]
+_Velocity = Callable[[_Array, _Array, _Array], tuple[_Array, _Array, _Array]]
+
+
+def _box_element(n: int, x0: float, velocity: _Velocity, length: float = 1.0) -> _Elem:
     """Affine element [x0, x0 + length] x [0, 1] x [0, 1] with n GLL points per direction."""
     g = 0.5 * (gll_nodes(n) + 1.0)
     z, y, x = np.meshgrid(g, g, length * g + x0, indexing="ij")
     return _Elem(np.stack((x, y, z), axis=0), np.stack(velocity(x, y, z), axis=0))
 
 
+def _linear_velocity(x: _Array, y: _Array, z: _Array) -> tuple[_Array, _Array, _Array]:
+    return 0.3 * x + 0.1 * y, -0.2 * y + 0.4 * z, 0.5 * x - 0.1 * z
+
+
 def test_gradient_average_keeps_a_continuous_gradient() -> None:
-    """A velocity linear in x, y, z has the same gradient in both elements: averaging changes nothing."""
-    vel = lambda x, y, z: (0.3 * x + 0.1 * y, -0.2 * y + 0.4 * z, 0.5 * x - 0.1 * z)  # noqa: E731
-    left, right = _box_element(6, 0.0, vel), _box_element(6, 1.0, vel)
+    """Averaging preserves the constant gradient of a linear velocity field."""
+    left, right = _box_element(6, 0.0, _linear_velocity), _box_element(6, 1.0, _linear_velocity)
     before = [velocity_gradient(left).copy(), velocity_gradient(right).copy()]
     stats = average_velocity_gradients([left, right])
     assert stats["shared_nodes"] == 36
-    for elem, ref in zip((left, right), before):
-        np.testing.assert_allclose(velocity_gradient(elem), ref, atol=1e-12)
+    for elem, ref in zip((left, right), before, strict=True):
+        np.testing.assert_allclose(velocity_gradient(elem), ref, rtol=1e-12, atol=1e-12)
 
 
 def test_gradient_average_takes_the_mean_on_a_shared_face() -> None:
     """Check a continuous velocity with a jump in dv/dx at x = 1.
 
-    du/dx is 2 on both sides of the face, so it does not jump; dv/dx does: v = x (left), v = 3 x - 2 (right).
-    On the shared face the averaged dv/dx is 2; away from the face each element keeps its own value.
+    Both elements have du/dx = 2 on the face. The left element has dv/dx = 1.
+    The right element has dv/dx = 3. Averaging gives 2 on the shared face.
+    Each element keeps its own gradient elsewhere.
     """
     left = _box_element(5, 0.0, lambda x, y, z: (x**2, x, np.zeros_like(z)))
     right = _box_element(5, 1.0, lambda x, y, z: (2.0 * x - 1.0, 3.0 * x - 2.0, np.zeros_like(z)))
@@ -235,27 +245,26 @@ def test_gradient_average_takes_the_mean_on_a_shared_face() -> None:
 
 
 def test_node_mass_sums_to_the_element_volume() -> None:
-    """The GLL quadrature integrates a constant exactly: the masses of a 2 x 1 x 1 box sum to 2."""
+    """The node masses of a 2 x 1 x 1 box sum to 2."""
     elem = _box_element(6, 0.0, lambda x, y, z: (x, y, z), length=2.0)
     np.testing.assert_allclose(node_mass(elem).sum(), 2.0, rtol=1e-12)
 
 
 def test_mass_weighted_average_keeps_a_continuous_gradient() -> None:
-    """A linear velocity has one gradient everywhere: the mass-weighted average changes nothing."""
-    vel = lambda x, y, z: (0.3 * x + 0.1 * y, -0.2 * y + 0.4 * z, 0.5 * x - 0.1 * z)  # noqa: E731
-    left, right = _box_element(6, 0.0, vel), _box_element(6, 1.0, vel, length=2.0)
+    """Mass weighting preserves the gradient of a linear velocity field."""
+    left, right = _box_element(6, 0.0, _linear_velocity), _box_element(6, 1.0, _linear_velocity, length=2.0)
     before = [velocity_gradient(left).copy(), velocity_gradient(right).copy()]
     average_velocity_gradients([left, right], weight="mass")
-    for elem, ref in zip((left, right), before):
-        np.testing.assert_allclose(velocity_gradient(elem), ref, atol=1e-12)
+    for elem, ref in zip((left, right), before, strict=True):
+        np.testing.assert_allclose(velocity_gradient(elem), ref, rtol=1e-12, atol=1e-12)
 
 
 def test_mass_weighted_average_on_a_shared_face() -> None:
-    """v = x on [0, 1] and v = 3 x - 2 on [1, 3]: dv/dx jumps from 1 to 3 at x = 1.
+    """Check the weighted mean where dv/dx jumps from 1 to 3.
 
-    The right element is twice as long, so its face nodes carry twice the mass (the
-    end GLL weights are equal). The mass-weighted dv/dx on the face is (1*1 + 2*3)/3 = 7/3;
-    the plain mean would be 2.
+    The right element has twice the length of the left element.
+    Its face nodes carry twice the mass. The weighted derivative is 7/3.
+    The arithmetic mean would be 2.
     """
     left = _box_element(5, 0.0, lambda x, y, z: (x, x, np.zeros_like(z)))
     right = _box_element(5, 1.0, lambda x, y, z: (x, 3.0 * x - 2.0, np.zeros_like(z)), length=2.0)
@@ -317,10 +326,7 @@ def test_gradient_average_render_manifest(tmp_path: Path, monkeypatch: pytest.Mo
         elem.pres[0] = box.pos[0]
     source = tmp_path / "cube0.f00001"
     writenek(str(source), data)
-    monkeypatch.setattr(renderer, "GRADIENT_AVERAGE", True)
-    monkeypatch.setattr(renderer, "GRADIENT_AVERAGE_TOLERANCE", 1e-5)
-    monkeypatch.setattr(renderer, "GRADIENT_AVERAGE_MARGIN", 0.0)
-    monkeypatch.setattr(renderer, "GRADIENT_AVERAGE_WEIGHT", "mass")
+    monkeypatch.setattr(renderer, "GRADIENT_OPTIONS", renderer._GradientOptions(1e-5, 0.0, "mass"))
     scenes = [renderer.scene_from_dict({"iso_specs": "p=1.5", "views": [], "roi": "none"}, False)]
     if vortex:
         scenes.append(

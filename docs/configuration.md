@@ -40,7 +40,9 @@ Built-in views include `top`, `side`, `front`, `iso`, `side_iso_left` and `side_
 
 ## Verification and movies
 
-The output root contains `manifest_index.json`. Its status stays `pending` throughout the run. Quadros writes snapshot counts to the index when the batch finishes or reports an error. If the process is killed, inspect individual snapshot manifests for completed work. Per-case directories hold one manifest, event log and text log per snapshot plus images. A writer reserves the output root, checks the batch headers and destinations, stages each snapshot, decodes its images and then publishes the set. A failed batch can contain completed snapshots. Earlier completed snapshots remain available. The next writer recovers an interrupted file replacement on filesystems supporting the required locks and renames.
+A recursive pattern such as `quadros render 'runs/**/wake.f*' --field p --iso 0.25 --out frames` searches every level under `runs`.
+
+The output root contains `manifest_index.json`. Its status stays `pending` throughout the run. Quadros writes snapshot counts to the index when the batch finishes or reports an error. If the process is killed, inspect individual snapshot manifests for completed work. Per-case directories hold one manifest, event log and text log per snapshot plus images. Inspection and manifest-based encoding hold a read lock until they finish. A writer reserves the output root, checks the batch headers and destinations, stages each snapshot, decodes its images and then publishes the set. A failed batch can contain completed snapshots. Earlier completed snapshots remain available. The next writer recovers an interrupted file replacement on filesystems supporting the required locks and renames.
 
 `quadros inspect` accepts a directory, an index or an individual snapshot manifest. For a failed attempt inspect the directory first. An older individual manifest may describe a previous successful run. Verification checks identities, counts, paths, image decoding, dimensions and byte sizes. It cannot establish physical correctness.
 

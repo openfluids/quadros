@@ -14,6 +14,9 @@ See the [migration guide](docs/migration.md) for configuration and command chang
 
 ### Fixed
 
+- Recursive snapshot patterns such as `'runs/**/wake.f*'` include nested directories. Use `--out` to collect results from multiple directories.
+- Inspection and movie encoding hold a read lock to keep frames from different runs out of the same movie.
+- Distinct isovalues retain their precision in filenames. Rendering rejects non-finite mesh coordinates and contour data.
 - A failed rerender preserves the last good frames. The next run recovers interrupted file replacements. Cleanup refuses to follow a replaced frame’s symlink.
 - `inspect` verifies the recorded files and identifies each snapshot. Stale manifests from other runs no longer inflate the frame count.
 - Field aliases resolve consistently in preflight, individual contours and compositions. Conflicting output filenames fail before rendering.

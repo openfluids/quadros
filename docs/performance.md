@@ -2,9 +2,10 @@
 
 ## Reproduce a run
 
-On Linux, use the same installed dependencies, graphics backend and thread limits for both versions. From the repository root with the Nek reader and FFmpeg installed, generate the two-snapshot example and run the benchmark.
+On Linux, use the same installed dependencies, graphics backend and thread limits for both versions. From the repository root, activate a virtual environment with Python 3.11–3.14 and make FFmpeg available on your path. Install the checkout, generate the two-snapshot example and run the benchmark.
 
 ```bash
+python -m pip install -e .
 export PYVISTA_OFF_SCREEN=true VTK_DEFAULT_OPENGL_WINDOW=vtkEGLRenderWindow
 export LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=4 VTK_SMP_MAX_THREADS=4
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
@@ -24,7 +25,7 @@ python benchmarks/render.py "$snapshot" --iso lambda2=-1 --average mass \
     --roi=-0.25,0.25,-0.5,0.5,-0.25,0.25 --hd > "$work/lambda2.json"
 ```
 
-The script writes temporary frames and a movie outside the input directory. Each process warms up once and times three subsequent runs against the same output directory. Increase `--repeat` to check memory over longer runs. JSON includes all timings in seconds, peak resident memory in MiB, PNG and movie sizes, contour counts and PNG digests. The script fails if the expected frame count or PNG digests change across repeats.
+The script fixes the image format to PNG, uses scale 1 and writes temporary frames and a movie outside the input directory. It samples memory immediately after encoding, before checking the output files. Each process warms up once and times three subsequent runs against the same output directory. Increase `--repeat` to check memory over longer runs. JSON includes all timings in seconds, peak resident memory in MiB, PNG and movie sizes, contour counts and PNG digests. The script fails if the expected frame count or PNG digests change across repeats.
 
 ## Local results
 

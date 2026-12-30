@@ -1,37 +1,64 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — Unreleased
 
-## 0.2.0
+### Breaking changes
 
-- Fixed failed rerenders removing previously successful images. Quadros stages each snapshot and recovers interrupted replacements on the next run.
-- Fixed stale indexes and missing snapshot names. Inspection now verifies the actual frames and fails on incomplete runs.
-- Fixed field alias resolution, accidental filename collisions and configuration leaking between Python calls. Review the [scalar numbering changes](docs/migration.md) before rerunning a case.
-- Changed missing contours to fail by default. Explicitly allow optional contours with `skip_missing_iso`.
-- Added quoted snapshot patterns, field and isovalue flags, optional body geometry and movie selection from verified manifests.
-- Included pymech by default and clarified that the renderer accepts single-file Nek5000 snapshots with coordinates.
-- Unified ParaView camera loading and export. Camera extraction writes only the requested file.
-- Improved velocity gradient computation by evaluating all three components together.
-- Added reproducible examples, headless batch instructions and local render benchmarks.
+- **Check passive scalar names before rerunning a case.** Two-digit names now follow Nek numbering. `s01` selects the first scalar and `s10` selects the tenth. To keep the eleventh scalar that `s10` selected in 0.1.4, use `scal10`. The explicit `scalN` spelling remains zero-based.
+- **Missing contours now fail the render.** Set `"skip_missing_iso": true` for optional contours. A snapshot that produces no frames still fails.
+- **Check the latest attempt before encoding.** Version 2 of `manifest_index.json` covers only the requested snapshots. Check `status` and `exit_code`. `quadros inspect` returns a nonzero exit code for failed or incomplete runs.
 
-## 0.1.4
+See the [migration guide](docs/migration.md) for configuration and command changes.
 
-- Added opt-in averaging of velocity gradients at shared Nek5000 nodes for
-  vorticity, Q and lambda2. Choose equal weights or GLL quadrature masses.
-  Existing renders keep per-element gradients by default.
-- Added gradient settings and shared-node counts to snapshot manifests.
-- Updated the review gate to check that reviews belong to the current pull
-  request and were started after the last change of target branch.
-- Updated locked dependencies and GitHub Actions.
+### Fixed
 
-## 0.1.3
+- A failed rerender preserves the last good frames. The next run recovers interrupted file replacements.
+- `inspect` verifies the recorded files and identifies each snapshot. Stale manifests from other runs no longer inflate the frame count.
+- Field aliases resolve consistently in preflight, individual contours and compositions. Conflicting output filenames fail before rendering.
+- Repeated Python calls no longer reuse another run’s output directory, settings or cameras.
 
-- Added vortex fields `omx`, `omy`, `omz`, `q` and `lambda2`, computed from velocity restarts
-- Added a disclaimer section to the README
-- Changed the locked build, test and rendering dependencies to newer releases, including security fixes for `pillow`, `certifi` and `urllib3`
-- Changed the author metadata to "Ricardo Frantz"
-- Changed `uv` to resolve only releases at least 7 days old in a source checkout
+### Added
 
-## 0.1.2
+- `render` accepts a quoted snapshot pattern, `--field`, `--iso` and `--body none`.
+- `encode` can select one verified series by scene, field, value, composition, view and resolution.
+- [A reproducible example](README.md#render-two-snapshots) generates two Nek snapshots and a movie.
 
-- Added the earlier releases 0.1.0 to 0.1.2; their notes are at https://github.com/openfluids/quadros/releases
+### Changed
+
+- The default installation includes pymech. Rendering requires single-file Nek5000 snapshots with mesh coordinates.
+- `extract-camera` writes only the requested JSON file. Direct ParaView loading and exported JSON use the same camera names.
+
+### Performance
+
+On a [1,000-element cavity benchmark](docs/performance.md), median Q render time fell by 20–26% compared with 0.1.4. Pressure-only rendering took 6% longer. All eight benchmark PNGs matched the previous version byte for byte.
+
+## [0.1.4](https://github.com/openfluids/quadros/releases/tag/v0.1.4) — 2026-12-30
+
+- Added optional velocity-gradient averaging at shared Nek5000 nodes. Choose equal weights or GLL quadrature masses. Per-element gradients remain the default.
+- Added averaging settings and shared-node counts to snapshot manifests.
+
+[Compare with 0.1.3](https://github.com/openfluids/quadros/compare/v0.1.3...v0.1.4)
+
+## [0.1.3](https://github.com/openfluids/quadros/releases/tag/v0.1.3) — 2026-11-13
+
+- Added vorticity components (`omx`, `omy`, `omz`), Q and `lambda2` calculated from velocity snapshots.
+- Updated locked dependencies to include security fixes for Pillow, certifi and urllib3.
+
+[Compare with 0.1.2](https://github.com/openfluids/quadros/compare/v0.1.2...v0.1.3)
+
+## [0.1.2](https://github.com/openfluids/quadros/releases/tag/v0.1.2) — 2026-08-02
+
+- Reduced the source download by excluding six ParaView state files. The renderer was unchanged.
+
+[Compare with 0.1.1](https://github.com/openfluids/quadros/compare/v0.1.1...v0.1.2)
+
+## [0.1.1](https://github.com/openfluids/quadros/releases/tag/v0.1.1) — 2026-08-01
+
+- Added the PyPI version badge to the README. No changes to rendering or command behavior.
+
+[Compare with 0.1.0](https://github.com/openfluids/quadros/compare/v0.1.0...v0.1.1)
+
+## [0.1.0](https://github.com/openfluids/quadros/releases/tag/v0.1.0) — 2026-07-31
+
+- First release. Render individual Nek5000 snapshots or a batch, inspect manifests, encode PNG frames with FFmpeg and extract ParaView cameras.
+- Added `quadros doctor` to check the rendering environment.

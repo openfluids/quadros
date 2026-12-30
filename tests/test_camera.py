@@ -21,8 +21,8 @@ def test_camera_roundtrip(tmp_path: Path) -> None:
           <Property name="CameraViewUp">
             <Element value="0"/><Element value="0"/><Element value="1"/>
           </Property>
-          <Property name="CameraParallelProjection" value="1"/>
-          <Property name="CameraParallelScale" value="2.5"/>
+          <Property name="CameraParallelProjection"><Element index="0" value="1"/></Property>
+          <Property name="CameraParallelScale"><Element index="0" value="2.5"/></Property>
           <Property name="CameraViewAngle" value="45"/>
         </Proxy>
         <ProxyCollection name="views"><Item id="17" name="Wake view"/></ProxyCollection>

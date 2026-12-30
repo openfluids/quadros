@@ -32,6 +32,10 @@ See the [migration guide](docs/migration.md) for configuration and command chang
 - The default installation includes pymech. Rendering requires single-file Nek5000 snapshots with mesh coordinates.
 - `extract-camera` writes only the requested JSON file. Direct ParaView loading and exported JSON use the same camera names.
 
+### Removed
+
+- Removed old ParaView states, camera bookmarks and case-specific configurations. The [0.1.4 source tree](https://github.com/openfluids/quadros/tree/v0.1.4) still contains them. You can still import cameras from your own `.pvsm` files.
+
 ### Performance
 
 - On a [1,000-element cavity benchmark](docs/performance.md), median Q render time fell by 20–26% compared with 0.1.4. Pressure-only rendering took 6% longer. All eight benchmark PNGs matched the previous version byte for byte.

@@ -127,6 +127,32 @@ def test_invalid_values_fail_preflight(nek_case, invalid):
     assert not list(nek_case.rglob("*.png"))
 
 
+def test_legacy_scene_presets_and_composition_overrides():
+    settings = Settings.from_env({"gradient_averaging": "off", "gradient_margin": 0})
+    assert settings.gradient_options is None
+    config = {
+        "scenes": [
+            {
+                "name": "velocity",
+                "iso_specs": ["u=0"],
+                "resolutions": ["fullhd", "2k", "4k"],
+                "surface_smooth_method": "taubin",
+                "surface_smooth_iterations": 20,
+            },
+            {
+                "name": "temperature",
+                "iso_specs": [],
+                "compositions": [{"iso_specs": ["temperature=0.52"], "resolutions": ["fullhd"]}],
+            },
+        ]
+    }
+    velocity, temperature = load_scenes(config, settings)
+    assert [size.label for size in velocity.resolutions] == ["fullhd", "2k", "4k"]
+    assert velocity.smoothing.surface_smooth_method == "taubin"
+    assert temperature.smoothing == settings.smoothing
+    assert temperature.compositions[0].resolutions == velocity.resolutions[:1]
+
+
 def test_legacy_paraview_metadata():
     config = {
         "_generated_from": "wake.pvsm",

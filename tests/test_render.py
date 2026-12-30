@@ -214,15 +214,6 @@ def test_invalid_cleanup_flag_marks_failed_attempt(nek_case, monkeypatch):
         inspect_manifest(nek_case / "out")
 
 
-def test_legacy_configs_and_resolution_presets():
-    from quadros.config import Settings, load_scenes
-
-    for path in (Path(__file__).resolve().parents[1] / "configs").glob("*.json"):
-        scenes = load_scenes(json.loads(path.read_text()), Settings())
-        assert scenes and all(s.resolutions[0].label == "fullhd" for s in scenes)
-    assert Settings.from_env({"gradient_averaging": "off", "gradient_margin": 0}).gradient_options is None
-
-
 def test_mixed_output_requires_choice_and_preserves_scene_schema(nek_case):
     out = nek_case / "frames"
     config = scene(nek_case, views=["front", "side"])

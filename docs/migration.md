@@ -16,7 +16,7 @@ Review scalar numbering and missing-contour behavior before rerunning an existin
 | `inspect manifest.json` | Also accepts a directory. Checks real files, identifies the source and reports a nonzero exit on errors. Old manifests lack proof of the intended number of frames. |
 | `manifest_index.json` | Version 2 describes only the latest attempt. The index stays pending until the batch ends. Check `status` and `exit_code` before reading per-snapshot entries. Paths relative to the output directory survive moving the whole tree. |
 | `encode --frames DIR` | Keeps filename ordering. Pass the render directory as a positional argument to select and verify one time series. |
-| Root ParaView files | Preserved under `archive/paraview/` in the source repository. The package includes a compact camera fixture. |
+| Old ParaView states and case configs | The original files remain in the [0.1.4 source tree](https://github.com/openfluids/quadros/tree/v0.1.4). For new renders, start with [the examples](../examples/) or [import a camera](configuration.md#cameras) from your own state. |
 
 The text log lists output paths relative to the output directory. The JSON event log contains `timer_start` and `timer_done` events. For image metadata, use the snapshot manifest's `images` array.
 

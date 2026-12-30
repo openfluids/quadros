@@ -54,12 +54,11 @@ dev = [
 ]
 
 [tool.hatch.build.targets.sdist]
-exclude = ["/.scratch", "/.venv"]
+exclude = ["/.scratch", "/.venv", "*.pvsm", "*.pvcvbc"]
 include = [
   "/src/quadros",
   "/tests",
   "/docs",
-  "/configs",
   "/examples",
   "/benchmarks",
   "/slurm",

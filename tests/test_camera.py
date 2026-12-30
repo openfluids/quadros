@@ -6,12 +6,28 @@ import pytest
 from quadros.camera import camera_record, load_camera_views_from_path, register_camera_views
 from quadros.paraview import extract_camera
 
-STATE = Path(__file__).parent / "fixtures" / "camera.pvsm"
-
 
 def test_camera_roundtrip(tmp_path: Path) -> None:
     state = tmp_path / "wake.pvsm"
-    state.write_bytes(STATE.read_bytes())
+    state.write_text(
+        """<ParaView><ServerManagerState>
+        <Proxy group="views" type="RenderView" id="17">
+          <Property name="CameraPosition">
+            <Element index="2" value="4"/><Element index="0" value="2"/><Element index="1" value="3"/>
+          </Property>
+          <Property name="CameraFocalPoint">
+            <Element value="1"/><Element value="0"/><Element value="0"/>
+          </Property>
+          <Property name="CameraViewUp">
+            <Element value="0"/><Element value="0"/><Element value="1"/>
+          </Property>
+          <Property name="CameraParallelProjection" value="1"/>
+          <Property name="CameraParallelScale" value="2.5"/>
+          <Property name="CameraViewAngle" value="45"/>
+        </Proxy>
+        <ProxyCollection name="views"><Item id="17" name="Wake view"/></ProxyCollection>
+        </ServerManagerState></ParaView>"""
+    )
     exported = tmp_path / "camera.json"
     assert extract_camera(state, exported) == 0
     assert set(tmp_path.iterdir()) == {state, exported}

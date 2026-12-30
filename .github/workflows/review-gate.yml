@@ -1,11 +1,11 @@
 # Fails when cubic did not complete a review, or when CodeRabbit was off or errored.
 # Passes with a warning when CodeRabbit is only rate limited.
-# Reads check runs only. Check titles are matched as text: update them here
+# Check titles are matched as text: update them here
 # when a vendor renames one.
 name: review-gate
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
 permissions:
   checks: read
   contents: read
@@ -22,12 +22,12 @@ jobs:
       github.event.pull_request.user.login != 'renovate[bot]' &&
       github.event.pull_request.draft == false
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         id: merge_checkout
         continue-on-error: true
-        timeout-minutes: 2
+        timeout-minutes: 5
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
@@ -43,38 +43,90 @@ jobs:
           CHECKOUT_OUTCOME: ${{ steps.merge_checkout.outcome }}
         run: |
           set -euo pipefail
-          # Latest check run of one app on this commit, as JSON; "null" when none or on an API error.
-          # gh prints an HTTP error body to stdout, so on failure the value is replaced, not appended to;
-          # the error text on stderr stays in the log. $2 (optional) is the exact check name:
-          # CodeRabbit publishes other checks under the same app, for example CodeRabbit Security.
-          latest() {
-            local out
-            out=$(gh api "repos/$REPO/commits/$SHA/check-runs?app_id=$1${2:+&check_name=$2}&filter=latest&per_page=100" \
-              --jq '[.check_runs[] | {id, status, conclusion, title: .output.title}] | max_by(.id)') || out=null
-            echo "$out"
+          # Association metadata on old check runs follows the current PR base.
+          # Only trust reviews started after the last retarget, even on a rerun.
+          review_window() {
+            # The query variables are bound by gh, not by the shell.
+            # shellcheck disable=SC2016
+            gh api graphql -f owner="${REPO%/*}" -f name="${REPO#*/}" -F pr="$PR" -f query='
+              query($owner:String!, $name:String!, $pr:Int!) {
+                repository(owner:$owner, name:$name) {
+                  pullRequest(number:$pr) {
+                    headRefOid baseRefName createdAt
+                    timelineItems(last:1, itemTypes:[BASE_REF_CHANGED_EVENT]) {
+                      nodes { ... on BaseRefChangedEvent { createdAt } }
+                    }
+                  }
+                }
+              }' | jq -er --arg sha "$SHA" --arg base "$BASE_REF" '
+                .data.repository.pullRequest
+                | select(.headRefOid == $sha and .baseRefName == $base)
+                | .timelineItems.nodes as $events
+                | select($events | type == "array")
+                | if $events == [] then .createdAt | fromdateiso8601
+                  else ($events[0].createdAt | fromdateiso8601) + 1 end'
+          }
+          if [ "$CHECKOUT_OUTCOME" != success ]; then
+            echo "::warning::History checkout failed. A direct review of the head is required."
+          fi
+          SINCE=$(review_window) || { echo "::error::Cannot verify the PR base history."; exit 1; }
+          # A fork can have no associated PRs and a shared commit can have several.
+          # Match each app's PR link before choosing its latest check. Only fall
+          # back to a single association when the app supplies no PR-specific link.
+          reviews() {
+            gh api --paginate --slurp "repos/$REPO/commits/$1/check-runs?filter=all&per_page=100" \
+              | jq -ce --arg sha "$1" --arg repo "$REPO" --argjson pr "$PR" --argjson since "$SINCE" '
+                def belongs_to_pr($prefixes):
+                  ((.details_url // "") | sub("[?#].*$"; "") | rtrimstr("/")
+                   | sub("^https://www[.]cubic[.]dev(?=/|$)"; "https://cubic.dev")) as $url
+                  | if $url == "" or $url == "https://coderabbit.ai" or $url == "https://cubic.dev"
+                    then [.pull_requests[]?.number] == [$pr]
+                    else any($prefixes[]; $url == (. + $repo + "/pull/" + ($pr | tostring))) end;
+                def recent: (.started_at | fromdateiso8601) >= $since;
+                def latest:
+                  max_by(.id) | if . != null and recent
+                  then {id, status, conclusion, title: .output.title} else null end;
+                [.[].check_runs[] | select(.head_sha == $sha)] as $all
+                | [$all[] | select(.app.id == 347564 and .name == "CodeRabbit")
+                   | select(belongs_to_pr(["https://app.coderabbit.ai/change-stack/"]))] as $cr
+                | [$all[] | select(.app.id == 1082092)
+                   | select(belongs_to_pr(["https://cubic.dev/", "https://cubic.dev/pr/"]))] as $cu
+                | {cr: ($cr | latest), cu: ($cu | latest),
+                   prior: any($cr[]; .status == "completed" and .conclusion == "success"
+                              and .output.title == "Finished" and recent)}'
           }
           # True when CodeRabbit finished a review on any commit of this PR
           # (the commits endpoint returns at most 250 commits).
           cr_reviewed_before() {
-            local shas c n
+            local shas c
             shas=$(gh api --paginate "repos/$REPO/pulls/$PR/commits?per_page=100" --jq '.[].sha') \
               || { echo "::error::could not list the PR commits"; exit 1; }
             for c in $shas; do
-              # filter=all: a later failed attempt on a commit does not hide its finished review
-              n=$(gh api "repos/$REPO/commits/$c/check-runs?app_id=347564&check_name=CodeRabbit&filter=all&per_page=100" \
-                    --jq '[.check_runs[] | select(.output.title=="Finished" and .conclusion=="success")] | length') || n=0
-              [ "$n" != 0 ] && return 0
+              if reviews "$c" | jq -e '.prior' >/dev/null; then return 0; fi
             done
             return 1
           }
+          parent_reviewed() {
+            local parent
+            parent=$(git rev-parse --verify "$SHA^1") || return 1
+            reviews "$parent" | jq -e '
+              .cr.status == "completed" and .cr.conclusion == "success" and .cr.title == "Finished" and
+              .cu.status == "completed" and .cu.conclusion == "success" and .cu.title == "AI review completed"
+            ' >/dev/null
+          }
           cr=null; cu=null
           for i in $(seq 1 36); do                     # 36 polls, 30 s apart, the last at 17.5 min
-            cr=$(latest 347564 CodeRabbit)             # CodeRabbit app, review check
-            cu=$(latest 1082092)                       # cubic app
+            checks=$(reviews "$SHA") || checks=null
+            cr=$(jq -c '.cr' <<<"$checks")
+            cu=$(jq -c '.cu' <<<"$checks")
             [ "$(jq -r '.status' <<<"$cr")" = completed ] && [ "$(jq -r '.status' <<<"$cu")" = completed ] && break
             if [ "$i" -lt 36 ]; then sleep 30; fi
           done
           echo "CodeRabbit: $cr"; echo "cubic: $cu"
+          if [ "$(review_window)" != "$SINCE" ]; then
+            echo "::error::PR head or target changed during review. Recheck the latest revision."
+            exit 1
+          fi
           cr_title=$(jq -r 'if .status=="completed" then .title else "missing" end' <<<"$cr")
           cr_concl=$(jq -r '.conclusion // "none"' <<<"$cr")
           cu_title=$(jq -r 'if .status=="completed" then .title else "missing" end' <<<"$cu")
@@ -87,7 +139,8 @@ jobs:
                [ "$cr_title" = "Incremental review skipped" ] ||
                [ "$cr_title" = "Review rate limited" ] ||
                { [ "$cr_title" = Finished ] && [ "$cr_concl" = success ]; }; } &&
-             { [ "$cr_concl" = skipped ] || [ "$cr_concl" = success ] || [ "$cr_concl" = neutral ]; }; then
+             { [ "$cr_concl" = skipped ] || [ "$cr_concl" = success ] || [ "$cr_concl" = neutral ]; } &&
+             parent_reviewed; then
             if python3 -I - <<'MERGE_REVIEW_PY'
           """Accept only an unchanged main merge with two reviews on its first parent."""
 
@@ -96,69 +149,13 @@ jobs:
           import re
           import subprocess
           import sys
-          from collections.abc import Callable, Sequence
-          from typing import TypedDict, cast
-
-
-          class CheckRun(TypedDict, total=False):
-              id: int
-              head_sha: str
-              app: dict[str, object] | None
-              name: str
-              status: str
-              conclusion: str | None
-              output: dict[str, object] | None
 
 
           def git(*args: str) -> bytes:
               return subprocess.check_output(["git", *args], stderr=subprocess.PIPE)
 
 
-          def reviewed(
-              checks: Sequence[CheckRun], sha: str, app: int, name: str | None, title: str
-          ) -> bool:
-              candidates = [
-                  c
-                  for c in checks
-                  if c.get("head_sha") == sha
-                  and (c.get("app") or {}).get("id") == app
-                  and (name is None or c.get("name") == name)
-              ]
-              if not candidates or any(not isinstance(c.get("id"), int) for c in candidates):
-                  return False
-              # GitHub check-run IDs increase with creation; API pagination order is not used.
-              newest = max(candidates, key=lambda c: c.get("id", 0))
-              return (
-                  newest.get("status") == "completed"
-                  and newest.get("conclusion") == "success"
-                  and (newest.get("output") or {}).get("title") == title
-              )
-
-
-          def check_runs(repo: str, sha: str) -> list[CheckRun]:
-              pages = cast(
-                  list[dict[str, list[CheckRun]]],
-                  json.loads(
-                      subprocess.check_output(
-                          [
-                              "gh",
-                              "api",
-                              "--paginate",
-                              "--slurp",
-                              f"repos/{repo}/commits/{sha}/check-runs?filter=all&per_page=100",
-                          ]
-                      )
-                  ),
-              )
-              return [check for page in pages for check in page["check_runs"]]
-
-
-          def merge_review(
-              main: str,
-              head: str,
-              repo: str,
-              read_checks: Callable[[str, str], list[CheckRun]] = check_runs,
-          ) -> tuple[bool, str]:
+          def merge_review(main: str, head: str) -> tuple[bool, str]:
               if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (main, head)):
                   return False, "Expected full commit SHAs."
               parents = git("rev-list", "--parents", "-n", "1", head).decode().split()[1:]
@@ -188,11 +185,6 @@ jobs:
                   )
               if pr_diff(main, parent) != pr_diff(main, head):
                   return False, "PR diff changed since the parent; new reviews are required."
-              checks = read_checks(repo, parent)
-              if not reviewed(checks, parent, 347564, "CodeRabbit", "Finished"):
-                  return False, "CodeRabbit did not complete a review on the merge parent."
-              if not reviewed(checks, parent, 1082092, None, "AI review completed"):
-                  return False, "cubic did not complete a review on the merge parent."
               return (
                   True,
                   f"Both bots reviewed parent {parent}; the PR diff is byte-identical after merging main.",
@@ -239,7 +231,7 @@ jobs:
                       )
                   else:
                       accepted, reason = merge_review(
-                          os.environ["BASE_SHA"], os.environ["SHA"], os.environ["REPO"]
+                          os.environ["BASE_SHA"], os.environ["SHA"]
                       )
                       if accepted and main_sha(os.environ["REPO"]) != os.environ["BASE_SHA"]:
                           accepted, reason = (

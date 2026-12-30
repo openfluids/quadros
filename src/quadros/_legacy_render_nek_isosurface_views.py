@@ -10,15 +10,19 @@ import traceback
 import weakref
 import xml.etree.ElementTree as ET
 from collections import defaultdict
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
+from typing import NamedTuple, Protocol, TypedDict, TypeVar, overload
 
 os.environ.setdefault("PYVISTA_OFF_SCREEN", "true")
 
 import numpy as np
 from numpy.polynomial import legendre
+from numpy.typing import NDArray
 from PIL import Image
 import pyvista as pv
 import vtk
@@ -86,6 +90,34 @@ CONTOUR_METHOD = os.environ.get("NEK_CONTOUR_METHOD", "contour").lower()
 CONTOUR_COMPUTE_NORMALS = env_bool("NEK_CONTOUR_COMPUTE_NORMALS", True)
 CONTOUR_COMPUTE_GRADIENTS = env_bool("NEK_CONTOUR_COMPUTE_GRADIENTS", False)
 CONTOUR_COMPUTE_SCALARS = env_bool("NEK_CONTOUR_COMPUTE_SCALARS", True)
+
+
+# Average the velocity gradient over the GLL nodes that neighbouring elements share,
+# before any vortex scalar is formed. Off by default, so older renders reproduce.
+class _GradientOptions(NamedTuple):
+    tolerance: float
+    margin: float
+    weight: str
+
+
+def _validate_gradient_options(tolerance: float, weight: str) -> None:
+    if not np.isfinite(tolerance) or tolerance <= 0:
+        raise ValueError("NEK_GRADIENT_AVERAGE_TOLERANCE requires a finite positive tolerance.")
+    if weight not in ("count", "mass"):
+        raise ValueError("NEK_GRADIENT_AVERAGE_WEIGHT requires weight 'count' or 'mass'.")
+
+
+def _gradient_options() -> _GradientOptions:
+    tolerance = float(os.environ.get("NEK_GRADIENT_AVERAGE_TOLERANCE", "1e-5"))
+    margin = float(os.environ.get("NEK_GRADIENT_AVERAGE_MARGIN", "1.0"))
+    weight = os.environ.get("NEK_GRADIENT_AVERAGE_WEIGHT", "count").strip().lower()
+    _validate_gradient_options(tolerance, weight)
+    if not np.isfinite(margin) or margin < 0:
+        raise ValueError("NEK_GRADIENT_AVERAGE_MARGIN must be finite and nonnegative.")
+    return _GradientOptions(tolerance, margin, weight)
+
+
+GRADIENT_OPTIONS = _gradient_options() if env_bool("NEK_GRADIENT_AVERAGE", False) else None
 SURFACE_CLEAN = env_bool("NEK_SURFACE_CLEAN", True)
 SURFACE_CLEAN_TOLERANCE = float(os.environ.get("NEK_SURFACE_CLEAN_TOLERANCE", "1e-10"))
 SURFACE_SMOOTH_METHOD = os.environ.get("NEK_SURFACE_SMOOTH_METHOD", "laplacian").lower()
@@ -251,10 +283,23 @@ DERIVED_FIELD_REQUIREMENTS = {
 # Jeong and Hussain order the eigenvalues lambda1 >= lambda2 >= lambda3.
 # lambda2 is the middle eigenvalue of S^2 + Omega^2.
 VORTEX_FIELDS = frozenset({"omx", "omy", "omz", "q", "lambda2"})
-_DIFF_MATRIX: dict[int, np.ndarray] = {}
+_FloatArray = NDArray[np.float64]
+
+
+class _Element(Protocol):
+    """The geometry and velocity arrays used from a Nek element."""
+
+    @property
+    def pos(self) -> NDArray[np.float32] | _FloatArray: ...
+
+    @property
+    def vel(self) -> NDArray[np.float32] | _FloatArray: ...
+
+
+_DIFF_MATRIX: dict[int, _FloatArray] = {}
 # One gradient serves every derived field on the same element.
 # The stored gradient stays valid while pos and vel stay unchanged.
-_VELOCITY_GRADIENTS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_VELOCITY_GRADIENTS: weakref.WeakKeyDictionary[_Element, _FloatArray] = weakref.WeakKeyDictionary()
 
 
 @dataclass(frozen=True)
@@ -461,7 +506,18 @@ def csv_list(value, default: str) -> tuple[str, ...]:
     return tuple(str(item).strip() for item in value if str(item).strip())
 
 
-def parse_setting_map(raw, value_parser=str) -> dict[str, object]:
+_Setting = TypeVar("_Setting")
+
+
+@overload
+def parse_setting_map(raw: object) -> dict[str, str]: ...
+
+
+@overload
+def parse_setting_map(raw: object, value_parser: Callable[[str], _Setting]) -> dict[str, _Setting]: ...
+
+
+def parse_setting_map(raw: object, value_parser: Callable[[str], object] = str) -> Mapping[str, object]:
     if raw is None:
         return {}
     if isinstance(raw, dict):
@@ -510,11 +566,10 @@ def parse_compositions(raw) -> tuple[CompositionSpec, ...]:
             raise ValueError("composition entries must be strings or objects")
 
         name = clean_label(item.get("name", f"composition_{index}"))
-        iso_text = item.get("iso_specs")
-        if iso_text is None:
+        raw_specs = item.get("iso_specs")
+        if raw_specs is None:
             raise ValueError(f"composition {name!r} is missing iso_specs")
-        if isinstance(iso_text, (list, tuple)):
-            iso_text = ";".join(str(part) for part in iso_text)
+        iso_text = ";".join(str(part) for part in raw_specs) if isinstance(raw_specs, (list, tuple)) else str(raw_specs)
 
         compositions.append(
             CompositionSpec(
@@ -571,7 +626,7 @@ def camera_view_spec(raw: dict):
         position = float_tuple(raw.get("position", raw.get("CameraPosition")), 3)
         focal_point = float_tuple(raw.get("focal_point", raw.get("CameraFocalPoint", raw.get("focalPoint"))), 3)
         view_up = float_tuple(raw.get("view_up", raw.get("CameraViewUp", raw.get("viewUp", (0, 1, 0)))), 3)
-    camera = {
+    camera: dict[str, tuple[float, ...] | float | bool] = {
         "position": position,
         "focal_point": focal_point,
         "view_up": view_up,
@@ -599,7 +654,7 @@ def camera_values_from_xml_property(proxy, name: str) -> list[str]:
     for prop in proxy.findall(".//Property"):
         if prop.attrib.get("name") != name:
             continue
-        elements = []
+        elements: list[tuple[int, str]] = []
         for element in prop.findall("Element"):
             if "value" not in element.attrib:
                 continue
@@ -628,7 +683,7 @@ def parse_paraview_camera_views(path: Path) -> dict[str, tuple]:
             or proxy.attrib.get("id")
             or f"paraview_{view_index}"
         )
-        raw = {
+        raw: dict[str, object] = {
             "CameraPosition": camera_values_from_xml_property(proxy, "CameraPosition"),
             "CameraFocalPoint": camera_values_from_xml_property(proxy, "CameraFocalPoint"),
             "CameraViewUp": camera_values_from_xml_property(proxy, "CameraViewUp") or (0, 1, 0),
@@ -838,7 +893,7 @@ def resolve_field_name(
 
 
 def expand_field_names(field_text: str, available_fields: tuple[str, ...]) -> list[str]:
-    fields = []
+    fields: list[str] = []
     tokens = [token for token in re.split(r"[,/| +]+", field_text.lower()) if token]
     for token in tokens:
         if token in {"all", "fields", "file", "available"}:
@@ -866,7 +921,7 @@ def style_map_candidates(field: str, value: float) -> tuple[str, ...]:
     label = value_label(value)
     field = canonical_field_name(field)
     names = (field, *FIELD_STYLE_ALIASES.get(field, ()))
-    candidates = []
+    candidates: list[str] = []
     for name in names:
         candidates.extend(
             (
@@ -989,8 +1044,8 @@ def group_iso_specs(specs: tuple[IsoSpec, ...]):
     return grouped
 
 
-def unique_iso_specs(spec_groups) -> tuple[IsoSpec, ...]:
-    unique = {}
+def unique_iso_specs(spec_groups: Iterable[tuple[IsoSpec, ...]]) -> tuple[IsoSpec, ...]:
+    unique: dict[tuple[str, float], IsoSpec] = {}
     for specs in spec_groups:
         for spec in specs:
             unique.setdefault((spec.field, spec.value), spec)
@@ -1042,7 +1097,7 @@ def make_render_case(path: Path) -> RenderCase:
     )
 
 
-def gll_nodes(n: int) -> np.ndarray:
+def gll_nodes(n: int) -> _FloatArray:
     """Return n Gauss-Lobatto-Legendre nodes on [-1, 1].
 
     Nek5000 places n nodes on one element edge.
@@ -1067,7 +1122,7 @@ def gll_nodes(n: int) -> np.ndarray:
     return nodes
 
 
-def gll_differentiation_matrix(n: int) -> np.ndarray:
+def gll_differentiation_matrix(n: int) -> _FloatArray:
     """Return the derivative matrix on Gauss-Lobatto-Legendre nodes.
 
     D[i, j] is the derivative at node i of the basis polynomial at node j.
@@ -1091,16 +1146,16 @@ def gll_differentiation_matrix(n: int) -> np.ndarray:
     return matrix
 
 
-def _differentiate(values: np.ndarray, matrix: np.ndarray, axis: int) -> np.ndarray:
+def _differentiate(values: _FloatArray, matrix: _FloatArray, axis: int) -> _FloatArray:
     moved = np.moveaxis(values, axis, -1)
     derived = moved @ matrix.T
     return np.moveaxis(derived, -1, axis)
 
 
 def _reference_derivatives(
-    component: np.ndarray,
-    matrices: tuple[np.ndarray, np.ndarray, np.ndarray],
-) -> np.ndarray:
+    component: _FloatArray,
+    matrices: tuple[_FloatArray, _FloatArray, _FloatArray],
+) -> _FloatArray:
     """Return d/dr, d/ds, d/dt of one scalar.
 
     The last axis of ``component`` is r.
@@ -1113,7 +1168,7 @@ def _reference_derivatives(
     return np.stack((dr, ds, dt), axis=0)
 
 
-def velocity_gradient(elem) -> np.ndarray:
+def velocity_gradient(elem: _Element) -> _FloatArray:
     """Return the velocity gradient at the nodes of one element.
 
     The result has shape (lz, ly, lx, 3, 3).
@@ -1126,20 +1181,15 @@ def velocity_gradient(elem) -> np.ndarray:
     cached = _VELOCITY_GRADIENTS.get(elem)
     if cached is not None:
         return cached
-    gradient = _velocity_gradient(elem)
+    gradient, _ = _gradient_and_jacobian(elem)
     _VELOCITY_GRADIENTS[elem] = gradient
     return gradient
 
 
-def _velocity_gradient(elem) -> np.ndarray:
+def _element_geometry(elem: _Element) -> tuple[tuple[_FloatArray, _FloatArray, _FloatArray], _FloatArray]:
     pos = np.asarray(elem.pos, dtype=np.float64)
-    vel = np.asarray(elem.vel, dtype=np.float64)
     if pos.ndim != 4 or pos.shape[0] != 3:
         raise ValueError("Position needs shape (3, lz, ly, lx).")
-    if vel.shape[0] < 3:
-        raise ValueError(f"The velocity array needs 3 components. This element has {vel.shape[0]}.")
-    if vel.shape[1:] != pos.shape[1:]:
-        raise ValueError("Position and velocity use different node counts on this element.")
     lz, ly, lx = pos.shape[1:]
     for count in (lx, ly, lz):
         if count < 2:
@@ -1151,10 +1201,118 @@ def _velocity_gradient(elem) -> np.ndarray:
     )
     jac = np.stack([_reference_derivatives(pos[axis], matrices) for axis in range(3)], axis=0)
     jac = np.moveaxis(jac, (0, 1), (-2, -1))
+    return matrices, jac
+
+
+def _gradient_and_jacobian(elem: _Element) -> tuple[_FloatArray, _FloatArray]:
+    matrices, jac = _element_geometry(elem)
+    vel = np.asarray(elem.vel, dtype=np.float64)
+    if vel.ndim != 4:
+        raise ValueError("Velocity needs shape (3, lz, ly, lx).")
+    if vel.shape[0] < 3:
+        raise ValueError(f"The velocity array needs 3 components. This element has {vel.shape[0]}.")
+    if vel.shape[1:] != jac.shape[:3]:
+        raise ValueError("Position and velocity use different node counts on this element.")
     inv_jac = np.linalg.inv(jac)
     reference = np.stack([_reference_derivatives(vel[axis], matrices) for axis in range(3)], axis=0)
     reference = np.moveaxis(reference, (0, 1), (-2, -1))
-    return reference @ inv_jac
+    return reference @ inv_jac, jac
+
+
+def node_mass(elem: _Element) -> _FloatArray:
+    """Return the GLL mass at each node of one element, shape (lz, ly, lx)."""
+    _, jac = _element_geometry(elem)
+    return _node_mass(jac)
+
+
+def _node_mass(jac: _FloatArray) -> _FloatArray:
+    """Nek5000 bm1 is the tensor product of GLL weights times the local volume scale."""
+    lz, ly, lx = jac.shape[:3]
+    weights = [gll_weights(n) for n in (lz, ly, lx)]
+    tensor = weights[0][:, None, None] * weights[1][None, :, None] * weights[2][None, None, :]
+    return tensor * np.abs(np.linalg.det(jac))
+
+
+@lru_cache(maxsize=64)
+def gll_weights(n: int) -> _FloatArray:
+    """Return the Gauss-Lobatto-Legendre quadrature weights for n nodes."""
+    order = n - 1
+    coeff = np.zeros(n)
+    coeff[-1] = 1.0
+    pn = legendre.legval(gll_nodes(n), coeff)
+    weights = np.asarray(2.0 / (order * (order + 1) * pn**2), dtype=np.float64)
+    weights.setflags(write=False)
+    return weights
+
+
+def _node_groups(elems: list[_Element], tolerance: float) -> NDArray[np.int64]:
+    """Map coincident nodes to one representative in input order."""
+    # Use physical distances. Rounding each coordinate can split neighbouring
+    # nodes across bins or merge points farther apart than the tolerance.
+    points = np.concatenate([np.asarray(elem.pos, dtype=np.float64).reshape(3, -1).T for elem in elems])
+    if not np.isfinite(points).all():
+        raise ValueError("Gradient averaging needs finite node coordinates.")
+    cloud = pv.PolyData()
+    cloud.points = points
+    locator = vtk.vtkStaticPointLocator()
+    locator.SetDataSet(cloud)
+    locator.SetTraversalOrder(locator.POINT_ORDER)
+    locator.BuildLocator()
+    group = np.empty(len(points), dtype=np.int64)
+    locator.MergePoints(tolerance, group)
+    local_groups = group.reshape(len(elems), -1)
+    if np.any(np.diff(np.sort(local_groups, axis=1), axis=1) == 0):
+        raise ValueError("Gradient averaging tolerance merges distinct nodes of the same element.")
+
+    return group
+
+
+def average_velocity_gradients(
+    elems: Iterable[_Element], tolerance: float = 1e-5, weight: str = "count"
+) -> dict[str, int]:
+    """Average velocity gradients at shared GLL nodes.
+
+    Each element differentiates its own velocity. The gradient can jump at a
+    shared face. Match nodes within the absolute distance ``tolerance``.
+    Use ``count`` for an arithmetic mean. Use ``mass`` to weight each gradient
+    by its GLL node mass. As in Nek5000, divide the weighted sum by the sum
+    of the masses (``bm1``).
+
+    Cache the result for all vortex fields. Leave other elements unchanged.
+    """
+    _validate_gradient_options(tolerance, weight)
+    elems = list(elems)
+    if not elems:
+        return {"elements": 0, "nodes": 0, "shared_nodes": 0}
+    shape = elems[0].pos.shape
+    if len(shape) != 4 or shape[0] != 3 or min(shape[1:]) < 2:
+        raise ValueError("Gradient averaging requires 3D elements with at least two nodes per axis.")
+    if any(elem.pos.shape != shape for elem in elems):
+        raise ValueError("Gradient averaging needs the same node count in every element.")
+
+    group = _node_groups(elems, tolerance)
+    counts = np.bincount(group)
+    shared = counts[group] > 1
+    # Accumulate only shared nodes. Interior gradients stay bit-for-bit intact.
+    indices, inverse = np.unique(group[shared], return_inverse=True)
+    inverse = inverse.ravel()
+    gradients = np.empty((len(elems), *shape[1:], 3, 3))
+    weights = np.ones((len(elems), group.size // len(elems)))
+    for k, elem in enumerate(elems):
+        gradients[k], jac = _gradient_and_jacobian(elem)
+        if weight == "mass":
+            weights[k] = _node_mass(jac).ravel()
+    masses = weights.ravel()[shared]
+    if not np.isfinite(masses).all() or np.any(masses <= 0):
+        raise ValueError("Shared node masses must be finite and positive.")
+    totals = np.bincount(inverse, weights=masses)
+    values = gradients.reshape(-1, 3, 3)
+    sums = np.zeros((indices.size, 3, 3))
+    np.add.at(sums, inverse, values[shared] * (masses / totals[inverse])[:, None, None])
+    values[shared] = sums[inverse]
+    for elem, block in zip(elems, gradients, strict=True):
+        _VELOCITY_GRADIENTS[elem] = block
+    return {"elements": len(elems), "nodes": int(group.size), "shared_nodes": int(indices.size)}
 
 
 def vortex_scalar(elem, field_name: str) -> np.ndarray:
@@ -1291,7 +1449,7 @@ def elem_intersects_roi(elem, bounds) -> bool:
 def extract_isosurfaces_for_field(field, specs: list[IsoSpec], scene: SceneSpec):
     field_name = specs[0].field
     bounds = scene.roi_bounds
-    pieces_by_spec = {spec: [] for spec in specs}
+    pieces_by_spec: dict[IsoSpec, list[pv.PolyData]] = {spec: [] for spec in specs}
     candidates_by_spec = {spec: 0 for spec in specs}
     roi_elements = 0
 
@@ -1590,8 +1748,14 @@ def validate_view_names(view_names: tuple[str, ...], context: str) -> None:
             raise ValueError(f"unknown view {view_label!r} in {context}; choose from {sorted(VIEWS)}")
 
 
+class _SurfaceMaterial(TypedDict, total=False):
+    pbr: bool
+    metallic: float
+    roughness: float
+
+
 def render_view(
-    layers: tuple[tuple[IsoSpec, object], ...],
+    layers: tuple[tuple[IsoSpec, pv.PolyData], ...],
     body,
     case: RenderCase,
     scene: SceneSpec,
@@ -1638,14 +1802,17 @@ def render_view(
             plotter = pv.Plotter(
                 off_screen=True,
                 border=False,
-                window_size=(render_resolution.width, render_resolution.height),
+                window_size=[render_resolution.width, render_resolution.height],
             )
             plotter.set_background(BACKGROUND)
-            if ANTI_ALIASING not in {"", "0", "false", "none"}:
-                anti_aliasing_kwargs = {}
-                if ANTI_ALIASING == "msaa":
-                    anti_aliasing_kwargs["multi_samples"] = ANTI_ALIASING_SAMPLES
-                plotter.enable_anti_aliasing(ANTI_ALIASING, **anti_aliasing_kwargs)
+            if ANTI_ALIASING == "msaa":
+                plotter.enable_anti_aliasing("msaa", multi_samples=ANTI_ALIASING_SAMPLES)
+            elif ANTI_ALIASING == "ssaa":
+                plotter.enable_anti_aliasing("ssaa")
+            elif ANTI_ALIASING == "fxaa":
+                plotter.enable_anti_aliasing("fxaa")
+            elif ANTI_ALIASING not in {"", "0", "false", "none"}:
+                raise ValueError(f"Unsupported PYVISTA_ANTI_ALIASING mode {ANTI_ALIASING!r}")
             if DEPTH_PEELING:
                 try:
                     plotter.enable_depth_peeling(
@@ -1675,7 +1842,7 @@ def render_view(
                         light_type="camera light", intensity=LIGHT_RIM))   # rim/back -> edge glow
                 except Exception:
                     pass
-            iso_pbr_kwargs = (
+            iso_pbr_kwargs: _SurfaceMaterial = (
                 dict(pbr=True, metallic=ISO_METALLIC, roughness=ISO_ROUGHNESS)
                 if ISO_PBR else {}
             )
@@ -1737,6 +1904,8 @@ def render_view(
             set_view(plotter, view_spec, scene.camera_zoom)
             image_array = plotter.screenshot(return_img=True, scale=render_resolution.scale)
             plotter.close()
+            if image_array is None:
+                raise RuntimeError("PyVista returned no image for the requested view.")
             source_image = Image.fromarray(image_array).convert("RGB")
 
         for resolution in aspect_group:
@@ -1789,6 +1958,35 @@ def render_view(
             log().info(f"Wrote {output} ({output.stat().st_size} bytes)", **record)
 
     return image_records
+
+
+def _resolve_scene_specs(
+    scene: SceneSpec, available_fields: tuple[str, ...]
+) -> tuple[tuple[IsoSpec, ...], list[tuple[CompositionSpec, tuple[IsoSpec, ...]]], tuple[IsoSpec, ...]]:
+    """Resolve standalone and composition fields before selecting gradient regions."""
+    scene_specs = parse_iso_specs(
+        scene.iso_specs_text,
+        available_fields,
+        scene.iso_colors,
+        scene.iso_opacities,
+        allow_empty=bool(scene.compositions),
+    )
+    composition_specs = [
+        (
+            composition,
+            parse_iso_specs(
+                composition.iso_specs_text,
+                available_fields,
+                scene.iso_colors,
+                scene.iso_opacities,
+            ),
+        )
+        for composition in scene.compositions
+    ]
+    all_specs = unique_iso_specs(
+        [scene_specs] + [specs for _, specs in composition_specs]
+    )
+    return scene_specs, composition_specs, all_specs
 
 
 def render_case(case: RenderCase, scenes: tuple[SceneSpec, ...]) -> None:
@@ -1866,11 +2064,40 @@ def render_case(case: RenderCase, scenes: tuple[SceneSpec, ...]) -> None:
             renderable_fields=list(renderable_fields),
         )
 
+        resolved = [_resolve_scene_specs(scene, available_fields) for scene in scenes]
+        gradient_average_stats = None
+        boxes = [
+            scene.roi_bounds
+            for scene, (_, _, specs) in zip(scenes, resolved, strict=True)
+            if any(spec.field in VORTEX_FIELDS for spec in specs)
+        ]
+        options = GRADIENT_OPTIONS
+        if options is not None and boxes:
+            bounded = [box for box in boxes if box is not None]
+            union = None
+            if len(bounded) == len(boxes):
+                m = options.margin
+                union = (
+                    min(b[0] for b in bounded) - m, max(b[1] for b in bounded) + m,
+                    min(b[2] for b in bounded) - m, max(b[3] for b in bounded) + m,
+                    min(b[4] for b in bounded) - m, max(b[5] for b in bounded) + m,
+                )
+            with log().timed("average_velocity_gradients", tolerance=options.tolerance):
+                gradient_average_stats = average_velocity_gradients(
+                    (elem for elem in field.elem if elem_intersects_roi(elem, union)),
+                    options.tolerance,
+                    options.weight,
+                )
+            log().info("Velocity gradient averaged over shared nodes", **gradient_average_stats)
+
         with log().timed("build_body_mesh", object=case.object_name):
             body = make_body_mesh(case.object_name)
 
         snapshot_time = float(field.time)
         snapshot_istep = int(field.istep)
+        scene_records: list[dict[str, object]] = []
+        contour_records: list[dict[str, object]] = []
+        image_records: list[dict[str, object]] = []
         manifest = {
             "source_file": str(case.field_path),
             "source_file_size_bytes": source_stat.st_size,
@@ -1902,6 +2129,11 @@ def render_case(case: RenderCase, scenes: tuple[SceneSpec, ...]) -> None:
                 "contour_compute_gradients": CONTOUR_COMPUTE_GRADIENTS,
                 "contour_compute_scalars": CONTOUR_COMPUTE_SCALARS,
                 "skip_missing_iso": SKIP_MISSING_ISO,
+                "gradient_average": options is not None,
+                "gradient_average_tolerance": options.tolerance if options else None,
+                "gradient_average_margin": options.margin if options else None,
+                "gradient_average_weight": options.weight if options else None,
+                "gradient_average_stats": gradient_average_stats,
                 "surface_clean": SURFACE_CLEAN,
                 "surface_clean_tolerance": SURFACE_CLEAN_TOLERANCE,
                 "default_surface_smooth_method": SURFACE_SMOOTH_METHOD,
@@ -1923,36 +2155,14 @@ def render_case(case: RenderCase, scenes: tuple[SceneSpec, ...]) -> None:
             },
             "log_path": str(log_path),
             "events_path": str(events_path),
-            "scenes": [],
-            "isocontours": [],
-            "images": [],
+            "scenes": scene_records,
+            "isocontours": contour_records,
+            "images": image_records,
             "timings": [],
         }
 
-        for scene in scenes:
+        for scene, (scene_specs, composition_specs, all_specs) in zip(scenes, resolved, strict=True):
             with log().timed("scene_total", scene=scene.name):
-                scene_specs = parse_iso_specs(
-                    scene.iso_specs_text,
-                    available_fields,
-                    scene.iso_colors,
-                    scene.iso_opacities,
-                    allow_empty=bool(scene.compositions),
-                )
-                composition_specs = [
-                    (
-                        composition,
-                        parse_iso_specs(
-                            composition.iso_specs_text,
-                            available_fields,
-                            scene.iso_colors,
-                            scene.iso_opacities,
-                        ),
-                    )
-                    for composition in scene.compositions
-                ]
-                all_specs = unique_iso_specs(
-                    [scene_specs] + [specs for _, specs in composition_specs]
-                )
                 if not all_specs:
                     log().warning(
                         "Skipping scene because no requested fields are renderable",
@@ -1965,7 +2175,7 @@ def render_case(case: RenderCase, scenes: tuple[SceneSpec, ...]) -> None:
                             for composition, specs in composition_specs
                         ],
                     )
-                    manifest["scenes"].append(
+                    scene_records.append(
                         {
                             "name": scene.name,
                             "skipped": True,
@@ -2023,7 +2233,7 @@ def render_case(case: RenderCase, scenes: tuple[SceneSpec, ...]) -> None:
                     iso_colors=scene.iso_colors,
                     iso_opacities=scene.iso_opacities,
                 )
-                manifest["scenes"].append(
+                scene_records.append(
                     {
                         "name": scene.name,
                         "roi_bounds": None if scene.roi_bounds is None else list(scene.roi_bounds),
@@ -2069,7 +2279,7 @@ def render_case(case: RenderCase, scenes: tuple[SceneSpec, ...]) -> None:
                     for spec in specs_for_field:
                         contour_record = dict(contour_stats[spec])
                         contour_record["scene"] = scene.name
-                        manifest["isocontours"].append(contour_record)
+                        contour_records.append(contour_record)
                     for spec, surface in surfaces.items():
                         surfaces_by_key[(spec.field, spec.value)] = surface
 
@@ -2078,7 +2288,7 @@ def render_case(case: RenderCase, scenes: tuple[SceneSpec, ...]) -> None:
                     if surface is None:
                         continue
                     for view_label in scene.view_names:
-                        manifest["images"].extend(
+                        image_records.extend(
                             render_view(
                                 ((spec, surface),),
                                 body,
@@ -2123,7 +2333,7 @@ def render_case(case: RenderCase, scenes: tuple[SceneSpec, ...]) -> None:
                     composition_views = composition.view_names or scene.view_names
                     composition_resolutions = composition.resolutions or scene.resolutions
                     for view_label in composition_views:
-                        manifest["images"].extend(
+                        image_records.extend(
                             render_view(
                                 layers,
                                 body,
@@ -2149,8 +2359,8 @@ def render_case(case: RenderCase, scenes: tuple[SceneSpec, ...]) -> None:
                 handle.write("\n")
         log().info(
             "Render job finished",
-            images=len(manifest["images"]),
-            contours=len(manifest["isocontours"]),
+            images=len(image_records),
+            contours=len(contour_records),
             manifest_path=str(manifest_path),
         )
     except Exception as exc:

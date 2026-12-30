@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "quadros"
-version = "0.1.4"
-description = "Snapshot, frame, and video renderer for PyVista-based dense-flow visualization with Nek5000 support"
+version = "0.2.0"
+description = "Render Nek5000 snapshots as isosurfaces and verify frames before encoding movies"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
@@ -27,6 +27,7 @@ classifiers = [
 ]
 dependencies = [
   "numpy",
+  "pymech",
   "pillow",
   "pyvista",
   "vtk",
@@ -46,34 +47,30 @@ quadros = "quadros.cli:main"
 [dependency-groups]
 dev = [
   "pytest>=8",
+  "mypy>=1.15",
   "build>=1.2",
   "twine>=5",
   "ruff>=0.8",
 ]
 
-# An allow-list, not an exclude-list. hatchling's default is to ship everything
-# git does not ignore, which put six ParaView state files (~5.5 MB) into the
-# 0.1.1 sdist. The repo root collects stray files over time, so an exclude-list
-# would silently ship each new one; naming what belongs cannot drift that way.
 [tool.hatch.build.targets.sdist]
+exclude = ["/.scratch", "/.venv", "*.pvsm", "*.pvcvbc"]
 include = [
-  "src/quadros",
-  "tests",
-  "docs",
-  "configs",
-  "slurm",
-  "README.md",
-  "LICENSE",
-  "pyproject.toml",
+  "/src/quadros",
+  "/tests",
+  "/docs",
+  "/examples",
+  "/benchmarks",
+  "/slurm",
+  "/README.md",
+  "/CHANGELOG.md",
+  "/LICENSE",
+  "/pyproject.toml",
 ]
 
 [tool.ruff]
 line-length = 120
 target-version = "py311"
-
-# The two _legacy_* modules are vendored scripts kept for reference, not
-# maintained source. Linting them produces noise nobody will act on.
-extend-exclude = ["src/quadros/_legacy_*.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W"]

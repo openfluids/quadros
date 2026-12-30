@@ -12,6 +12,10 @@ manifests/
 events/
 movies/
 
+# Local ParaView states and camera bookmarks
+*.pvsm
+*.pvcvbc
+
 # coverage
 .coverage
 htmlcov/

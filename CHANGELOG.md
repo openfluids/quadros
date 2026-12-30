@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 — Unreleased
+## [0.2.0](https://github.com/openfluids/quadros/releases/tag/v0.2.0) — 2026-12-30
 
 ### Breaking changes
 
@@ -15,7 +15,7 @@ See the [migration guide](docs/migration.md) for configuration and command chang
 ### Fixed
 
 - Recursive snapshot patterns such as `'runs/**/wake.f*'` include nested directories. Use `--out` to collect results from multiple directories.
-- Inspection and movie encoding hold a read lock to keep frames from different runs out of the same movie.
+- Inspection and manifest-based encoding lock the output directory while reading frames. Older read-only archives without a lock file remain readable.
 - Distinct isovalues retain their precision in filenames. Rendering rejects non-finite mesh coordinates and contour data.
 - A failed rerender preserves the last good frames. The next run recovers interrupted file replacements. Cleanup refuses to follow a replaced frame’s symlink.
 - `inspect` verifies the recorded files and identifies each snapshot. Stale manifests from other runs no longer inflate the frame count.
@@ -43,6 +43,8 @@ See the [migration guide](docs/migration.md) for configuration and command chang
 
 - On a [1,000-element cavity benchmark](docs/performance.md), median Q render time fell by 20–26% compared with 0.1.4. Pressure-only rendering took 6% longer. All eight benchmark PNGs matched the previous version byte for byte.
 - Shared-node gradient averaging used 29% less peak memory on an 8,000-element mesh and about 7% less on the cavity case. Both produced identical gradients.
+
+[Compare with 0.1.4](https://github.com/openfluids/quadros/compare/v0.1.4...v0.2.0)
 
 ## [0.1.4](https://github.com/openfluids/quadros/releases/tag/v0.1.4) — 2026-12-30
 

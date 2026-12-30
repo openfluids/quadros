@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.2.0
+
+- Fixed failed rerenders removing previously successful images. Quadros stages each snapshot and recovers interrupted replacements on the next run.
+- Fixed stale indexes and missing snapshot names. Inspection now verifies the actual frames and fails on incomplete runs.
+- Fixed field alias resolution, accidental filename collisions and configuration leaking between Python calls. Review the [scalar numbering changes](docs/migration.md) before rerunning a case.
+- Changed missing contours to fail by default. Explicitly allow optional contours with `skip_missing_iso`.
+- Added quoted snapshot patterns, field and isovalue flags, optional body geometry and movie selection from verified manifests.
+- Included pymech by default and clarified that the renderer accepts single-file Nek5000 snapshots with coordinates.
+- Unified ParaView camera loading and export. Camera extraction writes only the requested file.
+- Improved velocity gradient computation by evaluating all three components together.
+- Added reproducible examples, headless batch instructions and local render benchmarks.
+
 ## 0.1.4
 
 - Added opt-in averaging of velocity gradients at shared Nek5000 nodes for

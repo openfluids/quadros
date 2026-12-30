@@ -1,0 +1,15 @@
+{
+  "name": "vortex",
+  "body": "none",
+  "roi": "none",
+  "iso_specs": [],
+  "compositions": [
+    {"name": "signed_q", "iso_specs": ["q=+-0.86"]}
+  ],
+  "iso_colors": {"q-": "#00adb5", "q+": "#fa7352"},
+  "iso_opacities": {"q": 1.0},
+  "views": ["side_iso_left"],
+  "resolution": [960, 640],
+  "camera_zoom": 1.07,
+  "settings": {"annotation": false, "background": "#101820", "anti_aliasing": "ssaa", "iso_specular": 0.5, "iso_ambient": 0.47, "light_rig": true}
+}

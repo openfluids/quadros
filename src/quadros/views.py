@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TypedDict
@@ -13,13 +14,21 @@ import pyvista as pv
 from PIL import Image
 
 from .camera import set_view
-from .config import IsoSpec, RenderCase, RenderResolution, SceneSpec, Settings, clean_label, group_resolutions_by_aspect
+from .config import (
+    Frame,
+    IsoSpec,
+    RenderCase,
+    RenderResolution,
+    SceneSpec,
+    Settings,
+    clean_label,
+    group_resolutions_by_aspect,
+    iso_summary,
+)
 
 
 class RunLogger:
     def __init__(self, log_path: Path, events_path: Path):
-        self.log_path = log_path
-        self.events_path = events_path
         self.log_handle = log_path.open("w", encoding="utf-8")
         self.events_handle = events_path.open("w", encoding="utf-8")
         self.run_start = time.perf_counter()
@@ -42,11 +51,10 @@ class RunLogger:
         self.events_handle.write(json.dumps(record, sort_keys=True) + "\n")
         self.events_handle.flush()
 
-    def info(self, message: str, **metadata) -> None:
+    def info(self, message: str) -> None:
         line = f"{self._timestamp()} [INFO] {message}"
         self.log_handle.write(line + "\n")
         self.log_handle.flush()
-        self.event("log", level="info", message=message, **metadata)
 
     @contextmanager
     def timed(self, label: str, **metadata):
@@ -58,8 +66,8 @@ class RunLogger:
             seconds = time.perf_counter() - start
             record = {"label": label, "seconds": seconds, **metadata}
             self.timings.append(record)
-            self.info(f"{label}: {seconds:.3f} s", **metadata)
-            self.event("timer_done", label=label, seconds=seconds, **metadata)
+            self.info(f"{label}: {seconds:.3f} s")
+            self.event("timer_done", **record)
 
 
 def make_body_mesh(object_name: str, settings: Settings):
@@ -76,12 +84,12 @@ def make_body_mesh(object_name: str, settings: Settings):
 
 def save_image(settings: Settings, image: Image.Image, output: Path) -> None:
     save_kwargs = {}
-    if settings.image_format in {"jpeg", "webp"}:
-        save_kwargs["quality"] = settings.image_quality
+    if settings.image.image_format in {"jpeg", "webp"}:
+        save_kwargs["quality"] = settings.image.image_quality
         save_kwargs["optimize"] = True
-    elif settings.image_format == "png":
-        save_kwargs["compress_level"] = settings.png_compress_level
-    image.save(output, format=settings.image_format.upper(), **save_kwargs)
+    elif settings.image.image_format == "png":
+        save_kwargs["compress_level"] = settings.image.png_compress_level
+    image.save(output, format=settings.image.image_format.upper(), **save_kwargs)
 
 
 def image_for_resolution(source_image: Image.Image, resolution: RenderResolution) -> Image.Image:
@@ -91,32 +99,22 @@ def image_for_resolution(source_image: Image.Image, resolution: RenderResolution
     return source_image.resize(target_size, Image.Resampling.LANCZOS)
 
 
-def output_dir_for_resolution(case: RenderCase, scene: SceneSpec, resolution: RenderResolution) -> Path:
-    base_dir = case.output_dir / scene.name if scene.use_scene_subdir else case.output_dir
+def output_path(
+    case: RenderCase, scene: SceneSpec, frame: Frame, view_label: str, resolution: RenderResolution, extension: str
+) -> Path:
+    directory = case.output_dir / scene.name if scene.use_scene_subdir else case.output_dir
     if resolution.use_subdir:
-        return base_dir / resolution.label
-    return base_dir
-
-
-def output_name_for_resolution(
-    case: RenderCase,
-    scene: SceneSpec,
-    image_label: str,
-    view_label: str,
-    resolution: RenderResolution,
-    resolution_set: tuple[RenderResolution, ...],
-    extension: str,
-) -> str:
+        directory /= resolution.label
     stem_parts = [case.file_label]
     if scene.name != "default" and not scene.use_scene_subdir:
         stem_parts.append(scene.name)
-    stem_parts.extend([clean_label(image_label), view_label])
+    stem_parts.extend([clean_label(frame.label), view_label])
 
-    low_resolution_count = sum(not item.use_subdir for item in resolution_set)
+    low_resolution_count = sum(not item.use_subdir for item in frame.resolutions)
     if not resolution.use_subdir and low_resolution_count > 1:
         stem_parts.append(resolution.label)
 
-    return f"{'_'.join(stem_parts)}.{extension}"
+    return directory / f"{'_'.join(stem_parts)}.{extension}"
 
 
 class _SurfaceMaterial(TypedDict, total=False):
@@ -125,55 +123,122 @@ class _SurfaceMaterial(TypedDict, total=False):
     roughness: float
 
 
-def render_view(
-    settings: Settings,
-    logger: RunLogger,
-    root: Path,
-    layers: tuple[tuple[IsoSpec, pv.PolyData], ...],
-    body,
-    case: RenderCase,
-    scene: SceneSpec,
-    image_label: str,
-    title_label: str,
-    view_label: str,
-    view_spec,
-    resolution_set: tuple[RenderResolution, ...],
-    snapshot_time: float,
-    snapshot_istep: int,
-    image_kind: str = "single_iso",
-    composition_name: str | None = None,
-) -> list[dict]:
-    extension = settings.extension
-    image_records = []
-    primary_spec = layers[0][0]
-    layer_records = [
-        {
-            "field": spec.field,
-            "requested_field": spec.requested_field,
-            "value": spec.value,
-            "label": spec.label,
-            "color": spec.color,
-            "opacity": spec.opacity,
-            "points": int(surface.n_points),
-            "cells": int(surface.n_cells),
-        }
-        for spec, surface in layers
-    ]
+@dataclass(frozen=True)
+class Snapshot:
+    case: RenderCase
+    settings: Settings
+    logger: RunLogger
+    views: dict
+    body: pv.PolyData | None
+    time: float
+    istep: int
 
-    for aspect_group in group_resolutions_by_aspect(resolution_set):
-        render_resolution = max(
-            aspect_group,
-            key=lambda item: item.width * item.scale * item.height * item.scale,
+
+Layers = tuple[tuple[IsoSpec, pv.PolyData], ...]
+
+
+def _draw(plotter, snapshot: Snapshot, scene: SceneSpec, frame: Frame, layers: Layers, view_label: str) -> None:
+    style = snapshot.settings.appearance
+    case = snapshot.case
+    body = snapshot.body
+    plotter.set_background(style.background)
+    if style.anti_aliasing == "msaa":
+        plotter.enable_anti_aliasing("msaa", multi_samples=style.anti_aliasing_samples)
+    elif style.anti_aliasing == "ssaa":
+        plotter.enable_anti_aliasing("ssaa")
+    elif style.anti_aliasing == "fxaa":
+        plotter.enable_anti_aliasing("fxaa")
+    if style.depth_peeling:
+        if plotter.enable_depth_peeling(number_of_peels=style.depth_peels, occlusion_ratio=0.0) is False:
+            raise RuntimeError("Depth peeling unavailable on this renderer")
+    if style.ssao:
+        plotter.enable_ssao()
+    if style.environment_texture:
+        plotter.set_environment_texture(pv.read_texture(style.environment_texture))
+    if style.light_rig:
+        plotter.remove_all_lights()
+        for position, intensity in [
+            ((0.4, 0.5, 1.0), style.light_key),
+            ((-0.6, 0.2, 0.6), style.light_fill),
+            ((0, 0.3, -1), style.light_rim),
+        ]:
+            plotter.add_light(pv.Light(position=position, light_type="camera light", intensity=intensity))
+    iso_pbr_kwargs: _SurfaceMaterial = (
+        dict(pbr=True, metallic=style.iso_metallic, roughness=style.iso_roughness) if style.iso_pbr else {}
+    )
+    for spec, surface in layers:
+        plotter.add_mesh(
+            surface,
+            color=spec.color,
+            opacity=spec.opacity,
+            smooth_shading=style.iso_smooth_shading,
+            split_sharp_edges=style.iso_split_sharp_edges,
+            lighting=style.iso_lighting,
+            ambient=style.iso_ambient,
+            diffuse=style.iso_diffuse,
+            specular=style.iso_specular,
+            specular_power=style.iso_specular_power,
+            **iso_pbr_kwargs,
         )
-        with logger.timed(
-            "render_view",
-            scene=scene.name,
-            image=image_label,
-            view=view_label,
-            render_resolution=render_resolution.label,
-            layers=len(layers),
-            image_kind=image_kind,
-        ):
+    if body is not None:
+        plotter.add_mesh(
+            body,
+            color=style.body_color,
+            show_edges=False,
+            edge_color="white",
+            line_width=0.9,
+            smooth_shading=(case.object_name == "sphere"),
+            lighting=style.body_lighting,
+            ambient=style.body_ambient,
+            diffuse=style.body_diffuse,
+            specular=style.body_specular,
+            specular_power=style.body_specular_power,
+        )
+    if style.centerline:
+        _cx0, _cx1 = (float(v) for v in style.centerline.split(","))
+        plotter.add_mesh(
+            pv.Line((_cx0, 0.0, 0.0), (_cx1, 0.0, 0.0)),
+            color=style.centerline_color,
+            line_width=style.centerline_width,
+            lighting=False,
+        )
+    if style.annotation:
+        plotter.add_text(
+            (
+                f"{case.field_path.name}: t={snapshot.time:.6g}, step={snapshot.istep}\n"
+                f"{scene.name}: {iso_summary(frame.layers)}, {view_label}"
+            ),
+            position="upper_left",
+            font_size=12,
+            color="black",
+        )
+    if scene.show_bounds:
+        plotter.show_bounds(
+            grid="front",
+            location="outer",
+            ticks="outside",
+            xtitle="x",
+            ytitle="y",
+            ztitle="z",
+            font_size=8,
+        )
+    set_view(plotter, snapshot.views[view_label], scene.camera_zoom, snapshot.settings.body_diameter)
+
+
+def render_view(snapshot: Snapshot, scene: SceneSpec, frame: Frame, layers: Layers, view_label: str) -> list[dict]:
+    settings = snapshot.settings
+    case = snapshot.case
+    logger = snapshot.logger
+    image_kind = "composition" if frame.composition else "single_iso"
+    image_records = []
+    primary_spec = frame.layers[0]
+    layer_records = [
+        {**asdict(spec), "points": int(surface.n_points), "cells": int(surface.n_cells)} for spec, surface in layers
+    ]
+    context = dict(scene=scene.name, image=frame.label, view=view_label, layers=len(layers), image_kind=image_kind)
+    for aspect_group in group_resolutions_by_aspect(frame.resolutions):
+        render_resolution = max(aspect_group, key=lambda item: item.width * item.height * item.scale**2)
+        with logger.timed("render_view", render_resolution=render_resolution.label, **context):
             with closing(
                 pv.Plotter(
                     off_screen=True,
@@ -181,126 +246,25 @@ def render_view(
                     window_size=[render_resolution.width, render_resolution.height],
                 )
             ) as plotter:
-                plotter.set_background(settings.background)
-                if settings.anti_aliasing == "msaa":
-                    plotter.enable_anti_aliasing("msaa", multi_samples=settings.anti_aliasing_samples)
-                elif settings.anti_aliasing == "ssaa":
-                    plotter.enable_anti_aliasing("ssaa")
-                elif settings.anti_aliasing == "fxaa":
-                    plotter.enable_anti_aliasing("fxaa")
-                elif settings.anti_aliasing not in {"", "0", "false", "none"}:
-                    raise ValueError(f"Unsupported PYVISTA_ANTI_ALIASING mode {settings.anti_aliasing!r}")
-                if settings.depth_peeling:
-                    if plotter.enable_depth_peeling(number_of_peels=settings.depth_peels, occlusion_ratio=0.0) is False:
-                        raise RuntimeError("Depth peeling unavailable on this renderer")
-                if settings.ssao:
-                    plotter.enable_ssao()
-                if settings.environment_texture:
-                    plotter.set_environment_texture(pv.read_texture(settings.environment_texture))
-                if settings.light_rig:
-                    plotter.remove_all_lights()
-                    for position, intensity in [
-                        ((0.4, 0.5, 1.0), settings.light_key),
-                        ((-0.6, 0.2, 0.6), settings.light_fill),
-                        ((0, 0.3, -1), settings.light_rim),
-                    ]:
-                        plotter.add_light(pv.Light(position=position, light_type="camera light", intensity=intensity))
-                iso_pbr_kwargs: _SurfaceMaterial = (
-                    dict(pbr=True, metallic=settings.iso_metallic, roughness=settings.iso_roughness)
-                    if settings.iso_pbr
-                    else {}
-                )
-                for spec, surface in layers:
-                    plotter.add_mesh(
-                        surface,
-                        color=spec.color,
-                        opacity=spec.opacity,
-                        smooth_shading=settings.iso_smooth_shading,
-                        split_sharp_edges=settings.iso_split_sharp_edges,
-                        lighting=settings.iso_lighting,
-                        ambient=settings.iso_ambient,
-                        diffuse=settings.iso_diffuse,
-                        specular=settings.iso_specular,
-                        specular_power=settings.iso_specular_power,
-                        **iso_pbr_kwargs,
-                    )
-                if body is not None:
-                    plotter.add_mesh(
-                        body,
-                        color=settings.body_color,
-                        show_edges=False,
-                        edge_color="white",
-                        line_width=0.9,
-                        smooth_shading=(case.object_name == "sphere"),
-                        lighting=settings.body_lighting,
-                        ambient=settings.body_ambient,
-                        diffuse=settings.body_diffuse,
-                        specular=settings.body_specular,
-                        specular_power=settings.body_specular_power,
-                    )
-                if settings.centerline:
-                    _cx0, _cx1 = (float(v) for v in settings.centerline.split(","))
-                    plotter.add_mesh(
-                        pv.Line((_cx0, 0.0, 0.0), (_cx1, 0.0, 0.0)),
-                        color=settings.centerline_color,
-                        line_width=settings.centerline_width,
-                        lighting=False,
-                    )
-                if settings.annotation:
-                    plotter.add_text(
-                        (
-                            f"{case.field_path.name}: t={snapshot_time:.6g}, step={snapshot_istep}\n"
-                            f"{scene.name}: {title_label}, {view_label}"
-                        ),
-                        position="upper_left",
-                        font_size=12,
-                        color="black",
-                    )
-                if scene.show_bounds:
-                    plotter.show_bounds(
-                        grid="front",
-                        location="outer",
-                        ticks="outside",
-                        xtitle="x",
-                        ytitle="y",
-                        ztitle="z",
-                        font_size=8,
-                    )
-                set_view(plotter, view_spec, scene.camera_zoom, settings.body_diameter)
+                _draw(plotter, snapshot, scene, frame, layers, view_label)
                 image_array = plotter.screenshot(return_img=True, scale=render_resolution.scale)
             if image_array is None:
                 raise RuntimeError("PyVista returned no image for the requested view.")
             source_image = Image.fromarray(image_array).convert("RGB")
 
         for resolution in aspect_group:
-            output_dir = output_dir_for_resolution(case, scene, resolution)
-            output_dir.mkdir(parents=True, exist_ok=True)
-            output = output_dir / output_name_for_resolution(
-                case,
-                scene,
-                image_label,
-                view_label,
-                resolution,
-                resolution_set,
-                extension,
-            )
-            with logger.timed(
-                "save_image",
-                scene=scene.name,
-                image=image_label,
-                view=view_label,
-                resolution=resolution.label,
-                layers=len(layers),
-                image_kind=image_kind,
-            ):
+            output = output_path(case, scene, frame, view_label, resolution, settings.image.extension)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            with logger.timed("save_image", resolution=resolution.label, **context):
                 save_image(settings, image_for_resolution(source_image, resolution), output)
-            if not output.exists() or output.stat().st_size == 0:
+            size = output.stat().st_size
+            if not size:
                 raise RuntimeError(f"failed to write {output}")
+            relative = str(output.relative_to(case.output_dir.parent))
             record = {
-                "path": str(output),
-                "path_relative_to_output_root": str(output.relative_to(root)),
-                "bytes": output.stat().st_size,
-                "image_format": settings.extension,
+                "path_relative_to_output_root": relative,
+                "bytes": size,
+                "image_format": settings.image.extension,
                 "resolution": resolution.label,
                 "width": resolution.width * resolution.scale,
                 "height": resolution.height * resolution.scale,
@@ -308,18 +272,18 @@ def render_view(
                 "view": view_label,
                 "scene": scene.name,
                 "image_kind": image_kind,
-                "composition_name": composition_name,
-                "time": snapshot_time,
-                "istep": snapshot_istep,
+                "composition_name": frame.label if frame.composition else None,
+                "time": snapshot.time,
+                "istep": snapshot.istep,
                 "field": primary_spec.field,
                 "requested_field": primary_spec.requested_field,
                 "value": primary_spec.value,
-                "iso_label": image_label,
+                "iso_label": frame.label,
                 "iso_color": primary_spec.color,
                 "iso_opacity": primary_spec.opacity,
                 "layers": layer_records,
             }
             image_records.append(record)
-            logger.info(f"Wrote {output} ({output.stat().st_size} bytes)", **record)
+            logger.info(f"Wrote {relative} ({size} bytes)")
 
     return image_records

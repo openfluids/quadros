@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import json
-import os
+import re
 from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -11,15 +10,14 @@ from pathlib import Path
 from .camera import camera_record, register_camera_views
 from .config import (
     BUILTIN_VIEWS,
+    Frame,
     IsoSpec,
     RenderCase,
     RenderResolution,
     SceneSpec,
     Settings,
-    boolean,
     clean_label,
     group_iso_specs,
-    iso_summary,
     load_scenes,
     parse_iso_specs,
     unique_iso_specs,
@@ -28,17 +26,10 @@ from .fields import VORTEX_FIELDS, available_field_names, check_aliases, field_n
 from .gradients import GradientCache, average_velocity_gradients
 from .nek import read_header, read_snapshot
 from .outputs import RenderRun
+from .settings import GRADIENT_KEYS, clean_snapshot_output, default_config
 from .surfaces import elem_intersects_roi, extract_isosurfaces_for_field
-from .views import RunLogger, make_body_mesh, output_dir_for_resolution, output_name_for_resolution, render_view
-
-
-@dataclass(frozen=True)
-class Frame:
-    label: str
-    layers: tuple[IsoSpec, ...]
-    views: tuple[str, ...]
-    resolutions: tuple[RenderResolution, ...]
-    composition: bool = False
+from .validation import read_object
+from .views import RunLogger, Snapshot, make_body_mesh, output_path, render_view
 
 
 @dataclass(frozen=True)
@@ -63,7 +54,7 @@ def _resolve(scene: SceneSpec, names: tuple[str, ...], settings: Settings, alias
                 parse(comp.iso_specs_text),
                 comp.view_names or scene.view_names,
                 comp.resolutions or scene.resolutions,
-                True,
+                comp,
             )
         )
     return Scene(scene, frames, unique_iso_specs(f.layers for f in frames))
@@ -77,7 +68,13 @@ def _case(path: Path, settings: Settings) -> RenderCase:
         label = f"{series}_Re_{parent}" if parent.isdigit() else f"{series}_{parent}"
     body = settings.body_object
     if body == "auto":
-        body = next((name for name in ("cube", "sphere") if name in str(path).lower()), "none")
+        # Only the case directory and snapshot are meaningful. A numeric
+        # Reynolds-number directory may sit between them.
+        directory = path.parent.parent if path.parent.name.isdigit() else path.parent
+        tokens = re.findall(r"(?<![a-z0-9])(cube|sphere)\d*(?![a-z0-9])", f"{directory.name}/{path.name}".lower())
+        if len(set(tokens)) > 1:
+            raise ValueError(f"Ambiguous geometry for {path.name}. Choose --body cube, sphere or none.")
+        body = tokens[0] if tokens else "none"
     return RenderCase(path, Path(clean_label(label)), clean_label(path.name.replace(".", "_")), body)
 
 
@@ -99,12 +96,8 @@ def _destinations(
                 if view not in views:
                     raise ValueError(f"Unknown view {view!r} in {scene.spec.name}")
                 for res in frame.resolutions:
-                    directory = output_dir_for_resolution(case, scene.spec, res)
-                    filename = output_name_for_resolution(
-                        case, scene.spec, frame.label, view, res, frame.resolutions, settings.extension
-                    )
                     reserve(
-                        directory / filename,
+                        output_path(case, scene.spec, frame, view, res, settings.image.extension),
                         f"{case.field_path.name} {scene.spec.name} {frame.label} {[(s.field, s.value) for s in frame.layers]}",
                     )
     return manifest
@@ -153,14 +146,14 @@ def _scene_record(scene: Scene) -> dict:
         iso_opacities=spec.iso_opacities,
         resolutions=[_resolution_record(r) for r in spec.resolutions],
         surface_smoothing=dict(
-            method=spec.surface_smooth_method,
-            iterations=spec.surface_smooth_iterations,
-            relaxation=spec.surface_smooth_relaxation,
-            taubin_pass_band=spec.surface_taubin_pass_band,
-            edge_angle=spec.surface_smooth_edge_angle,
-            feature_angle=spec.surface_smooth_feature_angle,
-            boundary_smoothing=spec.surface_smooth_boundary,
-            feature_smoothing=spec.surface_smooth_feature,
+            method=spec.smoothing.surface_smooth_method,
+            iterations=spec.smoothing.surface_smooth_iterations,
+            relaxation=spec.smoothing.surface_smooth_relaxation,
+            taubin_pass_band=spec.smoothing.surface_taubin_pass_band,
+            edge_angle=spec.smoothing.surface_smooth_edge_angle,
+            feature_angle=spec.smoothing.surface_smooth_feature_angle,
+            boundary_smoothing=spec.smoothing.surface_smooth_boundary,
+            feature_smoothing=spec.smoothing.surface_smooth_feature,
         ),
     )
     record["iso_specs"] = [asdict(f.layers[0]) for f in scene.frames if not f.composition]
@@ -171,9 +164,10 @@ def _scene_record(scene: Scene) -> dict:
             views=f.views,
             iso_specs=[asdict(s) for s in f.layers],
             resolutions=[_resolution_record(r) for r in f.resolutions],
-            iso_specs_text=c.iso_specs_text,
+            iso_specs_text=f.composition.iso_specs_text,
         )
-        for f, c in zip((f for f in scene.frames if f.composition), spec.compositions, strict=True)
+        for f in scene.frames
+        if f.composition
     ]
     return record
 
@@ -181,7 +175,6 @@ def _scene_record(scene: Scene) -> dict:
 def _render_case(
     case: RenderCase,
     root: Path,
-    manifest: Path,
     scenes: list[Scene],
     settings: Settings,
     views: dict,
@@ -200,16 +193,26 @@ def _render_case(
         cache: GradientCache = {}
         stats = _average(field, scenes, settings, cache, logger)
         quality = asdict(settings)
+        for group in ("image", "surface", "smoothing", "appearance"):
+            quality.update(quality.pop(group))
         options = quality.pop("gradient_options")
         quality.update(
             gradient_average=bool(options),
             gradient_average_stats=stats,
-            default_iso_opacity=settings.iso_opacity,
-            default_surface_smooth_method=settings.surface_smooth_method,
+            default_iso_opacity=settings.appearance.iso_opacity,
+            default_surface_smooth_method=settings.smoothing.surface_smooth_method,
         )
         for key in ("tolerance", "weight", "margin"):
             quality["gradient_average_" + key] = options[key] if options else None
-        body = make_body_mesh(case.object_name, settings)
+        snapshot = Snapshot(
+            case,
+            settings,
+            logger,
+            views,
+            make_body_mesh(case.object_name, settings),
+            float(field.time),
+            int(field.istep),
+        )
         images: list[dict] = []
         contours: list[dict] = []
         skipped: list[dict] = []
@@ -228,33 +231,13 @@ def _render_case(
                 layers = tuple((s, surfaces[s.field, s.value]) for s in frame.layers)
                 expected += len(frame.views) * len(frame.resolutions)
                 for view in frame.views:
-                    images.extend(
-                        render_view(
-                            settings,
-                            logger,
-                            root,
-                            layers,
-                            body,
-                            case,
-                            scene.spec,
-                            frame.label,
-                            iso_summary(frame.layers),
-                            view,
-                            views[view],
-                            frame.resolutions,
-                            float(field.time),
-                            int(field.istep),
-                            image_kind="composition" if frame.composition else "single_iso",
-                            composition_name=frame.label if frame.composition else None,
-                        )
-                    )
+                    images.extend(render_view(snapshot, scene.spec, frame, layers, view))
         if not images:
             raise ValueError(f"No frames rendered for {source.name}")
-        data = dict(
+        return dict(
             source_file=str(source),
             source_file_size_bytes=stat.st_size,
             source_file_mtime=stat.st_mtime,
-            case_output_dir=str(case.output_dir),
             file_label=case.file_label,
             object_name=case.object_name,
             body_diameter=settings.body_diameter,
@@ -266,7 +249,7 @@ def _render_case(
             vars=list(field.var),
             available_fields=available,
             renderable_fields=renderable_field_names(available),
-            image_format=settings.extension,
+            image_format=settings.image.extension,
             render_config=str(config) if config else None,
             camera_file=settings.camera_file or None,
             registered_camera_views={name: camera_record(view) for name, view in views.items() if view[0] == "camera"},
@@ -280,7 +263,6 @@ def _render_case(
             expected_frames=expected,
             timings=logger.timings,
         )
-        (root / manifest).write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
 def render_snapshots(
@@ -293,24 +275,21 @@ def render_snapshots(
     iso: float | None = None,
     body: str | None = None,
 ) -> int:
-    from_env = os.getenv("NEK_RENDER_CONFIG")
-    if config is None and from_env:
-        config = Path(from_env)
+    config = config or default_config()
     snapshots = [path.absolute() for path in snapshots]
     with RenderRun(out, snapshots) as run:
-        run.clean = boolean(os.getenv("NEK_CLEAN_SNAPSHOT_OUTPUT", "true"))
-        data = json.loads(config.read_text(encoding="utf-8")) if config else {}
-        if not isinstance(data, dict):
-            raise ValueError("Expected a JSON object")
+        run.clean = clean_snapshot_output()
+        data = read_object(config) if config else {}
         if not isinstance(data.get("settings", {}), dict) or not isinstance(data.get("field_aliases", {}), dict):
             raise ValueError("settings and field_aliases must be JSON objects")
         overrides = dict(data.get("settings", {}))
-        for key in ["gradient_averaging", "gradient_tolerance", "gradient_margin", "skip_missing_iso"]:
+        for key in (*GRADIENT_KEYS, "skip_missing_iso"):
             if key in data:
                 overrides[key] = data[key]
         if body or "body" in data:
             overrides["body_object"] = body or data["body"]
-        settings = Settings.from_env(overrides)
+        simple = "scenes" not in data and (field is not None or "field" in data)
+        settings = Settings.from_env(overrides, simple=simple)
         aliases = data.get("field_aliases", {})
         views = {
             **BUILTIN_VIEWS,
@@ -324,7 +303,7 @@ def render_snapshots(
             with run.checking(source):
                 names = field_names(read_header(source).nb_vars)
                 if check:
-                    check_aliases(source, aliases)
+                    check_aliases(source, aliases, names)
                 case = _case(source, settings)
                 kind = case.object_name
                 if kind not in by_body:
@@ -336,6 +315,6 @@ def render_snapshots(
                 plans.append((case, manifest, resolved))
         del owners
         for case, manifest, resolved in plans:
-            with run.snapshot(case.field_path, manifest) as stage:
-                _render_case(case, stage, manifest, resolved, settings, views, config)
+            with run.snapshot(case.field_path, manifest) as (stage, record):
+                record.update(_render_case(case, stage, resolved, settings, views, config))
     return 0

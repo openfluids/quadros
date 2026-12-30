@@ -109,9 +109,13 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--case-dir", type=Path, required=True)
             p.add_argument("--pattern", required=True)
         p.add_argument("--config", type=Path)
-        p.add_argument("--field", help="scalar field, e.g. p, q, omz")
+        p.add_argument("--field", help="scalar field (p, q, omz). With --iso, defaults to one isometric Full HD image")
         p.add_argument("--iso", type=float, help="isosurface value")
-        p.add_argument("--body", choices=["auto", "cube", "sphere", "none"])
+        p.add_argument(
+            "--body",
+            choices=["auto", "cube", "sphere", "none"],
+            help="override body detection from the case and snapshot names",
+        )
         p.add_argument("--out", type=Path, help="output root (default: quadros/ beside snapshots)")
         p.add_argument("--check", action="store_true", help="also check unused field aliases")
         p.set_defaults(func=cmd_render)

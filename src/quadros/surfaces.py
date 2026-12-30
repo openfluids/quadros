@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -31,34 +32,34 @@ def append_polydata(pieces):
 
 
 def postprocess_surface(surface, scene: SceneSpec, settings: Settings):
-    if settings.surface_clean and surface.n_points > 0:
+    if settings.surface.surface_clean and surface.n_points > 0:
         surface = surface.clean(
             point_merging=True,
-            tolerance=settings.surface_clean_tolerance,
+            tolerance=settings.surface.surface_clean_tolerance,
             absolute=True,
         )
 
-    if scene.surface_smooth_iterations > 0 and surface.n_points > 0:
-        if scene.surface_smooth_method == "taubin":
+    if scene.smoothing.surface_smooth_iterations > 0 and surface.n_points > 0:
+        if scene.smoothing.surface_smooth_method == "taubin":
             surface = surface.smooth_taubin(
-                n_iter=scene.surface_smooth_iterations,
-                pass_band=scene.surface_taubin_pass_band,
-                edge_angle=scene.surface_smooth_edge_angle,
-                feature_angle=scene.surface_smooth_feature_angle,
-                boundary_smoothing=scene.surface_smooth_boundary,
-                feature_smoothing=scene.surface_smooth_feature,
+                n_iter=scene.smoothing.surface_smooth_iterations,
+                pass_band=scene.smoothing.surface_taubin_pass_band,
+                edge_angle=scene.smoothing.surface_smooth_edge_angle,
+                feature_angle=scene.smoothing.surface_smooth_feature_angle,
+                boundary_smoothing=scene.smoothing.surface_smooth_boundary,
+                feature_smoothing=scene.smoothing.surface_smooth_feature,
             )
-        elif scene.surface_smooth_method == "laplacian":
+        elif scene.smoothing.surface_smooth_method == "laplacian":
             surface = surface.smooth(
-                n_iter=scene.surface_smooth_iterations,
-                relaxation_factor=scene.surface_smooth_relaxation,
-                edge_angle=scene.surface_smooth_edge_angle,
-                feature_angle=scene.surface_smooth_feature_angle,
-                boundary_smoothing=scene.surface_smooth_boundary,
-                feature_smoothing=scene.surface_smooth_feature,
+                n_iter=scene.smoothing.surface_smooth_iterations,
+                relaxation_factor=scene.smoothing.surface_smooth_relaxation,
+                edge_angle=scene.smoothing.surface_smooth_edge_angle,
+                feature_angle=scene.smoothing.surface_smooth_feature_angle,
+                boundary_smoothing=scene.smoothing.surface_smooth_boundary,
+                feature_smoothing=scene.smoothing.surface_smooth_feature,
             )
 
-    if settings.contour_compute_normals and surface.n_points > 0:
+    if settings.surface.contour_compute_normals and surface.n_points > 0:
         surface = surface.compute_normals(
             point_normals=True,
             cell_normals=True,
@@ -110,10 +111,10 @@ def extract_isosurfaces_for_field(
             piece = grid.contour(
                 isosurfaces=[spec.value],
                 scalars=field_name,
-                compute_normals=settings.contour_compute_normals,
-                compute_gradients=settings.contour_compute_gradients,
-                compute_scalars=settings.contour_compute_scalars,
-                method=settings.contour_method,
+                compute_normals=settings.surface.contour_compute_normals,
+                compute_gradients=settings.surface.contour_compute_gradients,
+                compute_scalars=settings.surface.contour_compute_scalars,
+                method=settings.surface.contour_method,
             )
             if piece.n_points > 0:
                 pieces_by_spec[spec].append(piece)
@@ -149,18 +150,11 @@ def extract_isosurfaces_for_field(
                 "cells": int(surface.n_cells),
                 "skipped": False,
                 "bounds": list(surface.bounds),
-                "contour_method": settings.contour_method,
-                "compute_normals": settings.contour_compute_normals,
-                "surface_clean": settings.surface_clean,
-                "surface_clean_tolerance": settings.surface_clean_tolerance,
-                "surface_smooth_method": scene.surface_smooth_method,
-                "surface_smooth_iterations": scene.surface_smooth_iterations,
-                "surface_smooth_relaxation": scene.surface_smooth_relaxation,
-                "surface_taubin_pass_band": scene.surface_taubin_pass_band,
-                "surface_smooth_edge_angle": scene.surface_smooth_edge_angle,
-                "surface_smooth_feature_angle": scene.surface_smooth_feature_angle,
-                "surface_smooth_boundary": scene.surface_smooth_boundary,
-                "surface_smooth_feature": scene.surface_smooth_feature,
+                "contour_method": settings.surface.contour_method,
+                "compute_normals": settings.surface.contour_compute_normals,
+                "surface_clean": settings.surface.surface_clean,
+                "surface_clean_tolerance": settings.surface.surface_clean_tolerance,
+                **asdict(scene.smoothing),
             }
         )
 

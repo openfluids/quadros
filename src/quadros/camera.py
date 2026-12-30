@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import re
 import xml.etree.ElementTree as ET
@@ -10,6 +9,32 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from .validation import boolean, check_keys, read_object
+
+CAMERA_KEYS = {
+    "name",
+    "proxy_id",
+    "mode",
+    "pyvista_camera_position",
+    "camera_position",
+    "position",
+    "CameraPosition",
+    "focal_point",
+    "focalPoint",
+    "CameraFocalPoint",
+    "view_up",
+    "viewUp",
+    "CameraViewUp",
+    "parallel_scale",
+    "CameraParallelScale",
+    "view_angle",
+    "CameraViewAngle",
+    "parallel_projection",
+    "CameraParallelProjection",
+    "zoom",
+    "apply_scene_zoom",
+}
 
 
 def _name(text: str) -> str:
@@ -31,15 +56,6 @@ def float_tuple(raw, expected: int | None = None) -> tuple[float, ...]:
     if not all(math.isfinite(value) for value in values):
         raise ValueError("camera vectors must be finite")
     return values
-
-
-def bool_from_paraview_value(value: object) -> bool:
-    if isinstance(value, bool):
-        return value
-    if value is None:
-        return False
-    text = str(value).strip().lower()
-    return text not in {"", "0", "false", "no", "off"}
 
 
 def pyvista_camera_position_tuple(raw) -> tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...]]:
@@ -84,7 +100,7 @@ def camera_view_spec(raw: dict) -> tuple[str, dict[str, Any]]:
         ("apply_scene_zoom", "apply_scene_zoom"),
     ):
         if source_key in raw and raw[source_key] is not None:
-            camera[target_key] = bool_from_paraview_value(raw[source_key])
+            camera[target_key] = boolean(raw[source_key])
     for key in ("parallel_scale", "zoom", "view_angle"):
         if key in camera and (not math.isfinite(camera[key]) or camera[key] <= 0):
             raise ValueError(f"camera {key} must be finite and positive")
@@ -151,6 +167,8 @@ def paraview_cameras(path: Path) -> dict[str, dict]:
 
 
 def parse_json_camera_views(config: dict) -> dict[str, tuple]:
+    if "camera_views" in config and "cameras" in config:
+        raise ValueError("Use either camera_views or cameras")
     raw_views = config.get("camera_views", config.get("cameras"))
     if raw_views is None and "scenes" not in config:
         raw_views = config.get("views", config)
@@ -168,6 +186,7 @@ def parse_json_camera_views(config: dict) -> dict[str, tuple]:
     for name, raw in entries:
         if not isinstance(raw, dict):
             raise ValueError(f"expected an object for camera {name!r}")
+        check_keys(raw, CAMERA_KEYS, f"camera_views.{name}")
         spec = camera_view_spec(raw)
         labels = [_name(str(name))]
         if raw.get("proxy_id"):
@@ -181,9 +200,7 @@ def parse_json_camera_views(config: dict) -> dict[str, tuple]:
 
 def load_camera_views_from_path(path: Path) -> dict[str, tuple]:
     if path.suffix.lower() == ".json":
-        config = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(config, dict):
-            raise ValueError(f"expected a camera object in {path}")
+        config = read_object(path)
     else:
         config = {"camera_views": paraview_cameras(path)}
     return parse_json_camera_views(config)

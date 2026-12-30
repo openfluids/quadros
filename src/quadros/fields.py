@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -12,6 +11,7 @@ import numpy as np
 
 from .gradients import GradientCache, velocity_gradient
 from .nek import read_header
+from .validation import read_object
 
 if TYPE_CHECKING:
     from pymech.core import HexaData
@@ -150,11 +150,12 @@ def expand_field_names(field_text: str, available_fields: tuple[str, ...]) -> li
     return list(dict.fromkeys(fields))
 
 
-def check_aliases(snapshot: Path, aliases: Mapping[str, str]) -> None:
+def check_aliases(snapshot: Path, aliases: Mapping[str, str], names: tuple[str, ...] | None = None) -> None:
     """Validate all configured aliases against the header before reading the volume."""
     targets = _alias_targets(aliases)
     if targets:
-        names = field_names(read_header(snapshot).nb_vars)
+        if names is None:
+            names = field_names(read_header(snapshot).nb_vars)
         for key, target in targets.items():
             reason = _unavailable_reason(key, target, names)
             if reason:
@@ -163,7 +164,7 @@ def check_aliases(snapshot: Path, aliases: Mapping[str, str]) -> None:
 
 def assert_expected_fields(snapshot: Path, config: Path | None) -> None:
     if config is not None:
-        data = json.loads(config.read_text(encoding="utf-8"))
+        data = read_object(config)
         check_aliases(snapshot, data.get("field_aliases", {}))
 
 

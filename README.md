@@ -24,16 +24,16 @@ The generator writes two small synthetic snapshots into a fresh `case` directory
 ## Use your own data
 
 ```bash
-quadros render wake.f00001 --field q --iso 0.1 --body none --config examples/basic.json
+quadros render wake.f00001 --field q --iso 0.1 --body none
 ```
 
-Choose a value inside the range of your field. Quote patterns so Quadros receives the whole series. By default the output directory is `quadros/` beside the snapshots. Use `--out` to keep separate runs.
+Choose a value inside the range of your field. This command defaults to one isometric image at 1920 × 1080. Use [a configuration file](examples/basic.json) to change the view or image size. Quote patterns so Quadros receives the whole series. By default the output directory is `quadros/` beside the snapshots. Use `--out` to keep separate runs.
 
 A failed retry leaves the last good frames in place. The directory index reports the latest attempt. Inspection checks file integrity and completeness against recorded expectations. Keep the original snapshots for scientific verification and future renders.
 
 - [Scenes, cameras and movie selection](docs/configuration.md)
 - [Vorticity, Q, λ₂ and gradient averaging](docs/numerics.md)
-- [Upgrading from 0.1.4](docs/migration.md)
+- [Upgrading from 0.1.4](docs/migration.md) and [release history](CHANGELOG.md)
 - [Headless rendering and Slurm](docs/hpc-install.md)
 - [Benchmark results](docs/performance.md)
 

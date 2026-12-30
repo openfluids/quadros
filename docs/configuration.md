@@ -20,15 +20,19 @@ Start with [a single pressure contour](../examples/basic.json) or [a two-layer c
 
 This example needs pressure and at least one passive scalar. The eight images per snapshot come from two contours, two views and two resolutions. With `--check` Quadros checks every configured alias before loading the volume. Requested fields are always checked. An absent NekStab omega-R payload requires a case rebuild with `ifvox = .true.` and `mks <CASE>` before regenerating snapshots.
 
+With a single top-level `field` and `iso`, the default is one isometric view at 1920 × 1080. The same applies to `--field` and `--iso` without a config file. Legacy `iso_specs` and `scenes` keep their six views and three resolutions unless you specify them.
+
+Quadros rejects duplicate and unknown configuration keys. For example, `scenes[0].vews` suggests `views` in the first scene. Field alias names and color map keys remain user-defined.
+
 ## Fields and appearance
 
 - Use `field` and `iso` for a single scalar, or `iso_specs` for several. `"u=+-0.1"` requests both signs. A composition overlays multiple specs in one frame. Set `"iso_specs": []` at scene level when only the composition should render.
 - Choose `u`, `v`, `w`, `p`, `temp`, `s01` through `s99`, `speed` or a [derived vortex scalar](numerics.md). Use `scal0` for the first zero-based scalar array. Inspect an existing snapshot manifest's `available_fields` and `renderable_fields` for exact names.
 - `iso_colors` and `iso_opacities` map field names to colors and opacities from 0 to 1. Add a sign to the field name to style positive and negative levels separately. The keys use resolved field names.
-- `body` accepts `cube`, `sphere`, `none` or `auto`. Auto uses cube or sphere when that word occurs in the input path. Use an explicit choice for ambiguous names. Position and size come from `settings.body_center` and `settings.body_diameter`.
+- `body` accepts `cube`, `sphere`, `none` or `auto`. Auto looks for a separate word in the filename or case directory, ignoring case and allowing trailing digits. It recognizes `sphere0.f00001` and `cube/200/wake.f00001` but ignores `atmosphere`. If both names appear, choose one explicitly with `--body` or `body`. Position and size come from `settings.body_center` and `settings.body_diameter`.
 - `roi` selects whole elements whose bounds intersect the region. Use `"none"` for the full mesh or `"xmin,xmax,ymin,ymax,zmin,zmax"` with numeric limits. Automatic selection uses the full mesh without a body. For a cube or sphere it spans 1.5 diameters upstream, 12 downstream and 4 either side of the center in y and z.
 - `resolution` accepts a width and height pair such as `[640, 480]`. `resolutions` accepts preset names including `hd`, `fullhd`, `2k`, `4k` and `custom`. Quadros renders the largest size of each aspect ratio and downsamples the others. Presets starting at 2560 × 1440 normally use subdirectories.
-- The `settings` object accepts the typed [render settings](../src/quadros/config.py), including `background`, `annotation`, `anti_aliasing` and `image_format`. Its declarations list defaults and corresponding environment names. Choose PNG for lossless output. Numerical fields are calculated before any surface smoothing.
+- The `settings` object accepts the typed [render settings](settings.md), including `background`, `annotation`, `anti_aliasing` and `image_format`. The reference lists defaults and environment variables. Choose PNG for lossless output. Numerical fields are calculated before any surface smoothing.
 
 ## Cameras
 
@@ -36,7 +40,7 @@ Built-in views include `top`, `side`, `front`, `iso`, `side_iso_left` and `side_
 
 ## Verification and movies
 
-The output root contains `manifest_index.json`. Per-case directories hold one manifest, event log and text log per snapshot plus images. A writer reserves the output root, checks the batch headers and destinations, stages each snapshot, decodes its images and then publishes the set. A failed batch can contain completed snapshots. Earlier completed snapshots remain available. The next writer recovers an interrupted file replacement on filesystems supporting the required locks and renames.
+The output root contains `manifest_index.json`. Its status stays `pending` throughout the run. Quadros writes snapshot counts to the index when the batch finishes or reports an error. If the process is killed, inspect individual snapshot manifests for completed work. Per-case directories hold one manifest, event log and text log per snapshot plus images. A writer reserves the output root, checks the batch headers and destinations, stages each snapshot, decodes its images and then publishes the set. A failed batch can contain completed snapshots. Earlier completed snapshots remain available. The next writer recovers an interrupted file replacement on filesystems supporting the required locks and renames.
 
 `quadros inspect` accepts a directory, an index or an individual snapshot manifest. For a failed attempt inspect the directory first. An older individual manifest may describe a previous successful run. Verification checks identities, counts, paths, image decoding, dimensions and byte sizes. It cannot establish physical correctness.
 

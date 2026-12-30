@@ -10,13 +10,15 @@ Review scalar numbering and missing-contour behavior before rerunning an existin
 | `s01` through `s99` | One-based Nek header numbering. `s01` means `scal0`. **Old `s10` addressed `scal10`. Change it to `scal10` to retain the eleventh array.** Apply the same rule to old two-digit short names through `s99`. |
 | `s0` through `s9` and `scalN` | Zero-based as before. Prefer `scalN` for explicit array indices. `s00` is rejected. |
 | A missing contour | Fails by default. Use `skip_missing_iso` explicitly to allow partial scenes. An unknown field or zero images still fails. |
-| `NEK_OBJECT=auto` | Cube and sphere cases retain their body and wake region. Other paths use no body and the full mesh. Use `--body none` for arbitrary geometry. |
-| Old scene lists and compositions | Retained. Place scene keys inside `scenes` or use a single top-level scene. Duplicate output paths fail before drawing. |
+| `NEK_OBJECT=auto` | Auto checks the snapshot and case directory for distinct `cube` or `sphere` names, including numeric suffixes. Check paths that previously relied on substrings or a distant parent. Set `--body cube`, `--body sphere` or `--body none` explicitly to override detection. |
+| Old scene lists and compositions | Retained. Place scene keys inside `scenes` or use a single top-level scene. Fix unknown and duplicate JSON keys before rendering. Duplicate output paths fail before drawing. |
 | `extract-camera` | Writes only the requested JSON file. Direct and exported views support registered names and numeric proxy IDs. |
 | `inspect manifest.json` | Also accepts a directory. Checks real files, identifies the source and reports a nonzero exit on errors. Old manifests lack proof of the intended number of frames. |
-| `manifest_index.json` | Version 2 describes only the latest attempt. Check `status` and `exit_code` before reading per-snapshot entries. Paths relative to the output directory survive moving the whole tree. |
+| `manifest_index.json` | Version 2 describes only the latest attempt. The index stays pending until the batch ends. Check `status` and `exit_code` before reading per-snapshot entries. Paths relative to the output directory survive moving the whole tree. |
 | `encode --frames DIR` | Keeps filename ordering. Pass the render directory as a positional argument to select and verify one time series. |
 | Root ParaView files | Preserved under `archive/paraview/` in the source repository. The package includes a compact camera fixture. |
+
+The text log lists output paths relative to the output directory. The JSON event log contains `timer_start` and `timer_done` events. For image metadata, use the snapshot manifest's `images` array.
 
 ## Setting precedence
 

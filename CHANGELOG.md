@@ -6,31 +6,36 @@
 
 - **Check passive scalar names before rerunning a case.** Two-digit names now follow Nek numbering. `s01` selects the first scalar and `s10` selects the tenth. To keep the eleventh scalar that `s10` selected in 0.1.4, use `scal10`. The explicit `scalN` spelling remains zero-based.
 - **Missing contours now fail the render.** Set `"skip_missing_iso": true` for optional contours. A snapshot that produces no frames still fails.
+- **Check automatic body selection.** Quadros now matches `cube` and `sphere` as distinct names in the snapshot or case directory. Paths such as `atmosphere/run/wake.f00001` use the full mesh. Use `--body` to resolve an ambiguous name.
+- **Fix unknown and duplicate JSON keys.** Quadros rejects them before drawing and suggests corrections for common typos.
 - **Check the latest attempt before encoding.** Version 2 of `manifest_index.json` covers only the requested snapshots. Check `status` and `exit_code`. `quadros inspect` returns a nonzero exit code for failed or incomplete runs.
 
 See the [migration guide](docs/migration.md) for configuration and command changes.
 
 ### Fixed
 
-- A failed rerender preserves the last good frames. The next run recovers interrupted file replacements.
+- A failed rerender preserves the last good frames. The next run recovers interrupted file replacements. Cleanup refuses to follow a replaced frame’s symlink.
 - `inspect` verifies the recorded files and identifies each snapshot. Stale manifests from other runs no longer inflate the frame count.
 - Field aliases resolve consistently in preflight, individual contours and compositions. Conflicting output filenames fail before rendering.
 - Repeated Python calls no longer reuse another run’s output directory, settings or cameras.
 
 ### Added
 
-- `render` accepts a quoted snapshot pattern, `--field`, `--iso` and `--body none`.
+- `render` accepts a quoted snapshot pattern. With `--field` and `--iso`, it defaults to one isometric image at 1920 × 1080 per snapshot.
 - `encode` can select one verified series by scene, field, value, composition, view and resolution.
 - [A reproducible example](README.md#render-two-snapshots) generates two Nek snapshots and a movie.
 
 ### Changed
 
+- The [settings reference](docs/settings.md) lists JSON keys, defaults and environment variables.
+- The batch index is written at the start and end of a run. Snapshot manifests still publish as each snapshot finishes. The JSON event log now records timings without duplicating image metadata.
 - The default installation includes pymech. Rendering requires single-file Nek5000 snapshots with mesh coordinates.
 - `extract-camera` writes only the requested JSON file. Direct ParaView loading and exported JSON use the same camera names.
 
 ### Performance
 
-On a [1,000-element cavity benchmark](docs/performance.md), median Q render time fell by 20–26% compared with 0.1.4. Pressure-only rendering took 6% longer. All eight benchmark PNGs matched the previous version byte for byte.
+- On a [1,000-element cavity benchmark](docs/performance.md), median Q render time fell by 20–26% compared with 0.1.4. Pressure-only rendering took 6% longer. All eight benchmark PNGs matched the previous version byte for byte.
+- Shared-node gradient averaging used 29% less peak memory on an 8,000-element mesh and about 7% less on the cavity case. Both produced identical gradients.
 
 ## [0.1.4](https://github.com/openfluids/quadros/releases/tag/v0.1.4) — 2026-12-30
 

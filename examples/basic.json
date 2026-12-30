@@ -1,0 +1,7 @@
+{
+  "field": "p",
+  "iso": 0.25,
+  "views": ["iso"],
+  "resolution": [640, 480],
+  "roi": "none"
+}

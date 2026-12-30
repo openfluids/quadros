@@ -1,115 +1,75 @@
+"""Command-line interface for Nek5000 rendering and verification."""
+
 from __future__ import annotations
 
 import argparse
+import glob
 import importlib.util
+import sys
 from pathlib import Path
 
-from .encode import encode_frames
+from . import __version__, encode
 from .manifests import inspect_manifest
 from .paraview import extract_camera
-from .render import render_snapshots
-
-
-def default_output_dir_for_snapshot(snapshot: Path) -> Path:
-    return snapshot.parent / "quadros"
-
-
-def default_output_dir_for_case(case_dir: Path) -> Path:
-    return case_dir / "quadros"
 
 
 def _has_pymech() -> bool:
-    """Whether Nek5000 field inspection is available.
-
-    pymech is an optional extra (`quadros[nek5000]`). find_spec on the top-level
-    package is not enough: fields.py imports `pymech.neksuite.field`, and a broken
-    or partial install resolves the parent while failing on the submodule.
-    """
     try:
         return importlib.util.find_spec("pymech.neksuite.field") is not None
-    except (ImportError, ModuleNotFoundError, ValueError):
+    except (ImportError, ValueError):
         return False
-
-
-def _has_ffmpeg() -> bool:
-    """Report ffmpeg exactly as `encode` resolves it, not as PATH sees it.
-
-    encode._resolve_ffmpeg() prefers the static binary inside `imageio_ffmpeg`
-    and only falls back to PATH, so `shutil.which("ffmpeg")` alone would call a
-    perfectly working venv broken. Same reasoning as the pymech note below:
-    doctor must not report failure for a setup that renders and encodes fine.
-    """
-    from . import encode
-
-    try:
-        return bool(encode._resolve_ffmpeg())
-    except (RuntimeError, ImportError, OSError):
-        return False
-
-
-def doctor(_: argparse.Namespace) -> int:
-    checks = {
-        "pyvista": importlib.util.find_spec("pyvista") is not None,
-        "vtk": importlib.util.find_spec("vtk") is not None,
-        "ffmpeg": _has_ffmpeg(),
-    }
-    # pymech is the `nek5000` extra, not a requirement. Reported so the state is
-    # visible, but deliberately excluded from the exit status: an install without
-    # it renders every VTK-readable format perfectly well, and failing here would
-    # tell a non-Nek user their setup is broken when it is not.
-    optional = {"pymech (nek5000 extra)": _has_pymech()}
-
-    for name, ok in checks.items():
-        print(f"{name}: {'ok' if ok else 'missing'}")
-
-    # Offscreen rendering smoke: catches broken VTK/OSMesa setups that
-    # importlib.find_spec cannot see (e.g. no display + no software rasteriser).
-    # _offscreen_render_smoke prints its own line, including the failure reason.
-    if checks["pyvista"] and checks["vtk"]:
-        checks["offscreen_render"] = _offscreen_render_smoke()
-
-    for name, ok in optional.items():
-        print(f"{name}: {'ok' if ok else 'not installed (Nek5000 inspection unavailable)'}")
-
-    return 0 if all(checks.values()) else 1
 
 
 def _offscreen_render_smoke() -> bool:
-    import os
-    import tempfile
-    os.environ.setdefault("PYVISTA_OFF_SCREEN", "true")
+    from contextlib import closing
+
     try:
-        import pyvista
-        pyvista.OFF_SCREEN = True
-        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
-            tmp_path = tmp.name
-        try:
-            plotter = pyvista.Plotter(off_screen=True, window_size=(64, 64))
-            plotter.add_mesh(pyvista.Sphere())
-            plotter.screenshot(tmp_path)
-            plotter.close()
-            ok = os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 0
-        finally:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        print(f"offscreen_render: {'ok' if ok else 'failed (empty png)'}")
-        return ok
+        import pyvista as pv
+
+        with closing(pv.Plotter(off_screen=True, window_size=[64, 64])) as plotter:
+            plotter.add_mesh(pv.Sphere())
+            image = plotter.screenshot(return_img=True)
+            return image is not None and bool(image.max() != image.min())
     except Exception as exc:
-        print(f"offscreen_render: failed ({type(exc).__name__}: {exc})")
+        print(f"Offscreen test failed: {exc}", file=sys.stderr)
         return False
 
 
+def doctor(args: argparse.Namespace) -> int:
+    checks = {name: importlib.util.find_spec(name) is not None for name in ("pyvista", "vtk")}
+    checks["offscreen_render"] = all(checks.values()) and _offscreen_render_smoke()
+    checks["pymech"] = _has_pymech()
+    try:
+        checks["ffmpeg"] = bool(encode._resolve_ffmpeg())
+    except (RuntimeError, OSError, ImportError):
+        checks["ffmpeg"] = False
+    for name, ok in checks.items():
+        print(f"{name}: {'ok' if ok else 'missing'}")
+    if getattr(args, "render_only", False):
+        checks.pop("ffmpeg")
+    return int(not all(checks.values()))
+
+
 def cmd_render(args: argparse.Namespace) -> int:
-    out = args.out or default_output_dir_for_snapshot(args.snapshot)
-    return render_snapshots([args.snapshot], args.config, out, check=args.check)
+    from .render import render_snapshots
 
-
-def cmd_render_many(args: argparse.Namespace) -> int:
-    snapshots = sorted(args.case_dir.glob(args.pattern))
-    out = args.out or default_output_dir_for_case(args.case_dir)
-    return render_snapshots(snapshots, args.config, out, check=args.check)
+    if args.command == "render-many":
+        if Path(args.pattern).is_absolute():
+            raise ValueError("--pattern must be relative to --case-dir")
+        snapshots = sorted(args.case_dir.glob(args.pattern))
+        parent = args.case_dir
+    else:
+        raw = args.snapshot
+        snapshots = [Path(raw)] if Path(raw).exists() or not glob.has_magic(raw) else sorted(map(Path, glob.glob(raw)))
+        parent = snapshots[0].parent if snapshots else Path(raw).parent
+        if not args.out and (glob.has_magic(str(parent)) or any(p.parent != parent for p in snapshots)):
+            raise ValueError("Set --out when matching snapshots across directories")
+    out = args.out or parent / "quadros"
+    result = render_snapshots(
+        snapshots, args.config, out, check=args.check, field=args.field, iso=args.iso, body=args.body
+    )
+    print(out / "manifest_index.json")
+    return result
 
 
 def cmd_inspect(args: argparse.Namespace) -> int:
@@ -118,59 +78,73 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def cmd_encode(args: argparse.Namespace) -> int:
-    encode_frames(args.frames, args.out, fps=args.fps, glob=args.glob)
+    selectors = {key: getattr(args, key) for key in ("scene", "field", "view", "resolution", "composition", "value")}
+    if args.frames:
+        if any(value is not None for value in selectors.values()):
+            raise ValueError("Frame selectors require a manifest or render directory")
+        encode.encode_frames(args.frames, args.out, args.fps, args.glob or "*.png")
+    else:
+        if args.glob:
+            raise ValueError("--glob requires --frames")
+        encode.encode_manifest(args.manifest, args.out, args.fps, **selectors)
     return 0
-
-
-def cmd_extract_camera(args: argparse.Namespace) -> int:
-    return extract_camera(args.state, args.out)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="quadros")
+    parser.add_argument("--version", action="version", version=__version__)
+    parser.add_argument("--debug", action="store_true", help="show tracebacks")
     sub = parser.add_subparsers(dest="command", required=True)
-
-    p = sub.add_parser("doctor", help="check local rendering dependencies")
+    p = sub.add_parser("doctor", help="check rendering and encoding dependencies")
+    p.add_argument("--render-only", action="store_true", help="allow rendering without FFmpeg")
     p.set_defaults(func=doctor)
+    for command in ("render", "render-many"):
+        p = sub.add_parser(
+            command,
+            help="render one snapshot or a quoted pattern" if command == "render" else "render a case directory",
+        )
+        if command == "render":
+            p.add_argument("snapshot")
+        else:
+            p.add_argument("--case-dir", type=Path, required=True)
+            p.add_argument("--pattern", required=True)
+        p.add_argument("--config", type=Path)
+        p.add_argument("--field", help="scalar field, e.g. p, q, omz")
+        p.add_argument("--iso", type=float, help="isosurface value")
+        p.add_argument("--body", choices=["auto", "cube", "sphere", "none"])
+        p.add_argument("--out", type=Path, help="output root (default: quadros/ beside snapshots)")
+        p.add_argument("--check", action="store_true", help="also check unused field aliases")
+        p.set_defaults(func=cmd_render)
 
-    p = sub.add_parser("render", help="render one Nek snapshot")
-    p.add_argument("snapshot", type=Path)
-    p.add_argument("--config", type=Path)
-    p.add_argument("--out", type=Path, help="output root; defaults to SNAPSHOT_PARENT/quadros")
-    p.add_argument("--check", action="store_true", help="preflight configured field aliases before rendering")
-    p.set_defaults(func=cmd_render)
-
-    p = sub.add_parser("render-many", help="render snapshots matched under a case directory")
-    p.add_argument("--case-dir", type=Path, required=True)
-    p.add_argument("--pattern", required=True)
-    p.add_argument("--config", type=Path)
-    p.add_argument("--out", type=Path, help="output root; defaults to CASE_DIR/quadros")
-    p.add_argument("--check", action="store_true", help="preflight configured field aliases before rendering")
-    p.set_defaults(func=cmd_render_many)
-
-    p = sub.add_parser("inspect", help="summarize a render manifest")
-    p.add_argument("manifest", type=Path)
+    p = sub.add_parser("inspect", help="verify recorded frames and report missing output")
+    p.add_argument("manifest", type=Path, help="render directory, index or snapshot manifest")
     p.set_defaults(func=cmd_inspect)
 
-    p = sub.add_parser("encode", help="encode PNG frames into a movie with ffmpeg")
-    p.add_argument("--frames", type=Path, required=True)
+    p = sub.add_parser("encode", help="encode a verified series or explicit frame directory")
+    group = p.add_mutually_exclusive_group(required=True)
+    group.add_argument("manifest", nargs="?", type=Path)
+    group.add_argument("--frames", type=Path)
+    p.add_argument("--glob")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--fps", type=int, default=24)
-    p.add_argument("--glob", default="*.png")
+    for name in ("scene", "field", "view", "resolution", "composition"):
+        p.add_argument("--" + name)
+    p.add_argument("--value", type=float)
     p.set_defaults(func=cmd_encode)
 
-    p = sub.add_parser("extract-camera", help="extract camera JSON from a ParaView .pvsm state")
+    p = sub.add_parser("extract-camera", help="extract camera views from a ParaView state")
     p.add_argument("state", type=Path)
     p.add_argument("--out", type=Path, required=True)
-    p.set_defaults(func=cmd_extract_camera)
-
+    p.set_defaults(func=lambda args: extract_camera(args.state, args.out))
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    return args.func(args)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        return args.func(args)
+    except (ValueError, RuntimeError, ImportError, OSError, ArithmeticError, TypeError) as exc:
+        if args.debug:
+            raise
+        print(f"quadros: {exc}", file=sys.stderr)
+        return 1

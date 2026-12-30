@@ -1,0 +1,56 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from quadros.camera import camera_record, load_camera_views_from_path, register_camera_views
+from quadros.paraview import extract_camera
+
+STATE = Path(__file__).parent / "fixtures" / "camera.pvsm"
+
+
+def test_camera_roundtrip(tmp_path: Path) -> None:
+    state = tmp_path / "wake.pvsm"
+    state.write_bytes(STATE.read_bytes())
+    exported = tmp_path / "camera.json"
+    assert extract_camera(state, exported) == 0
+    assert set(tmp_path.iterdir()) == {state, exported}
+    assert list(json.loads(exported.read_text())["camera_views"]) == ["Wake_view"]
+
+    views = load_camera_views_from_path(state)
+    assert views == register_camera_views({"camera_file": "camera.json"}, tmp_path)
+    assert views["17"] == views["Wake_view"]
+    assert camera_record(views["17"]) == {
+        "mode": "camera",
+        "position": [2, 3, 4],
+        "focal_point": [1, 0, 0],
+        "view_up": [0, 0, 1],
+        "parallel_projection": True,
+        "parallel_scale": 2.5,
+        "view_angle": 45,
+    }
+    assert register_camera_views() == {}
+
+
+def test_malformed_or_empty_state_preserves_export(tmp_path: Path) -> None:
+    state = tmp_path / "wake.pvsm"
+    out = tmp_path / "camera.json"
+    out.write_text("original")
+    for bad in ("<ParaView>", "<ParaView/>"):
+        state.write_text(bad)
+        with pytest.raises(ValueError):
+            extract_camera(state, out)
+    assert out.read_text() == "original"
+
+
+def test_reject_ambiguous_camera_names() -> None:
+    camera = {"camera_position": "1,2,3; 0,0,0; 0,1,0"}
+    with pytest.raises(ValueError, match="ambiguous camera"):
+        register_camera_views({"camera_views": {"View 1": camera, "View_1": camera}})
+
+
+@pytest.mark.parametrize("position", ["0 0 0", "0 1 0", "nan 1 1"])
+def test_reject_invalid_vectors(position: str) -> None:
+    camera = {"position": position, "focal_point": "0,0,0", "view_up": "0,1,0"}
+    with pytest.raises(ValueError, match="camera"):
+        register_camera_views({"camera_views": {"case": camera}})

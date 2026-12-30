@@ -6,8 +6,9 @@ import re
 from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from .camera import camera_record, register_camera_views
+from .camera import ViewSpec, camera_record, register_camera_views
 from .config import (
     BUILTIN_VIEWS,
     Frame,
@@ -28,8 +29,12 @@ from .nek import read_header, read_snapshot
 from .outputs import RenderRun
 from .settings import GRADIENT_KEYS, clean_snapshot_output, default_config
 from .surfaces import elem_intersects_roi, extract_isosurfaces_for_field
-from .validation import read_object
-from .views import RunLogger, Snapshot, make_body_mesh, output_path, render_view
+from .validation import JsonObject, read_object
+from .views import ImageRecord, RunLogger, Snapshot, make_body_mesh, output_path, render_view
+
+if TYPE_CHECKING:
+    import pyvista as pv
+    from pymech.core import HexaData
 
 
 @dataclass(frozen=True)
@@ -39,8 +44,8 @@ class Scene:
     contours: tuple[IsoSpec, ...]
 
 
-def _resolve(scene: SceneSpec, names: tuple[str, ...], settings: Settings, aliases: dict) -> Scene:
-    def parse(text: str, allow_empty: bool = False):
+def _resolve(scene: SceneSpec, names: tuple[str, ...], settings: Settings, aliases: dict[str, str]) -> Scene:
+    def parse(text: str, allow_empty: bool = False) -> tuple[IsoSpec, ...]:
         return parse_iso_specs(
             text, names, scene.iso_colors, scene.iso_opacities, allow_empty, settings=settings, aliases=aliases
         )
@@ -79,9 +84,9 @@ def _case(path: Path, settings: Settings) -> RenderCase:
 
 
 def _destinations(
-    case: RenderCase, scenes: list[Scene], views: dict, settings: Settings, owners: dict[Path, str]
+    case: RenderCase, scenes: list[Scene], views: dict[str, ViewSpec], settings: Settings, owners: dict[Path, str]
 ) -> Path:
-    def reserve(path: Path, source: str):
+    def reserve(path: Path, source: str) -> None:
         if path in owners:
             raise ValueError(f"Duplicate output {path} for {owners[path]} and {source}")
         owners[path] = source
@@ -103,7 +108,9 @@ def _destinations(
     return manifest
 
 
-def _average(field, scenes: list[Scene], settings: Settings, cache: GradientCache, logger: RunLogger):
+def _average(
+    field: HexaData, scenes: list[Scene], settings: Settings, cache: GradientCache, logger: RunLogger
+) -> dict[str, int] | None:
     options = settings.gradient_options
     boxes = [scene.spec.roi_bounds for scene in scenes if any(spec.field in VORTEX_FIELDS for spec in scene.contours)]
     if options is None or not boxes:
@@ -121,7 +128,7 @@ def _average(field, scenes: list[Scene], settings: Settings, cache: GradientCach
         )
 
 
-def _resolution_record(resolution: RenderResolution) -> dict:
+def _resolution_record(resolution: RenderResolution) -> JsonObject:
     return dict(
         label=resolution.label,
         width=resolution.width,
@@ -133,9 +140,9 @@ def _resolution_record(resolution: RenderResolution) -> dict:
     )
 
 
-def _scene_record(scene: Scene) -> dict:
+def _scene_record(scene: Scene) -> JsonObject:
     spec = scene.spec
-    record: dict = dict(
+    record: JsonObject = dict(
         name=spec.name,
         views=spec.view_names,
         roi_bounds=spec.roi_bounds,
@@ -177,9 +184,9 @@ def _render_case(
     root: Path,
     scenes: list[Scene],
     settings: Settings,
-    views: dict,
+    views: dict[str, ViewSpec],
     config: Path | None,
-):
+) -> JsonObject:
     case = replace(case, output_dir=root / case.output_dir)
     case.output_dir.mkdir(parents=True, exist_ok=True)
     log_path = case.output_dir / f"{case.file_label}_render.log"
@@ -213,12 +220,12 @@ def _render_case(
             float(field.time),
             int(field.istep),
         )
-        images: list[dict] = []
-        contours: list[dict] = []
-        skipped: list[dict] = []
+        images: list[ImageRecord] = []
+        contours: list[JsonObject] = []
+        skipped: list[dict[str, str]] = []
         expected = 0
         for scene in scenes:
-            surfaces = {}
+            surfaces: dict[tuple[str, float], pv.PolyData] = {}
             for name, specs in group_iso_specs(scene.contours).items():
                 with logger.timed("extract_field_isosurfaces", field=name, scene=scene.spec.name):
                     extracted, records = extract_isosurfaces_for_field(field, specs, scene.spec, settings, cache=cache)
@@ -280,9 +287,11 @@ def render_snapshots(
     with RenderRun(out, snapshots) as run:
         run.clean = clean_snapshot_output()
         data = read_object(config) if config else {}
-        if not isinstance(data.get("settings", {}), dict) or not isinstance(data.get("field_aliases", {}), dict):
+        raw_settings = data.get("settings", {})
+        aliases = data.get("field_aliases", {})
+        if not isinstance(raw_settings, dict) or not isinstance(aliases, dict):
             raise ValueError("settings and field_aliases must be JSON objects")
-        overrides = dict(data.get("settings", {}))
+        overrides = dict(raw_settings)
         for key in (*GRADIENT_KEYS, "skip_missing_iso"):
             if key in data:
                 overrides[key] = data[key]
@@ -290,8 +299,7 @@ def render_snapshots(
             overrides["body_object"] = body or data["body"]
         simple = "scenes" not in data and (field is not None or "field" in data)
         settings = Settings.from_env(overrides, simple=simple)
-        aliases = data.get("field_aliases", {})
-        views = {
+        views: dict[str, ViewSpec] = {
             **BUILTIN_VIEWS,
             **register_camera_views(data, config.parent if config else None, settings.camera_file),
         }

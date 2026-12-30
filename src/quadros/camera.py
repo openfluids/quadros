@@ -5,12 +5,36 @@ from __future__ import annotations
 import math
 import re
 import xml.etree.ElementTree as ET
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
 
 import numpy as np
 
-from .validation import boolean, check_keys, read_object
+from .validation import boolean, check_keys, finite_number, read_object
+
+if TYPE_CHECKING:
+    import pyvista as pv
+
+Vector = tuple[float, float, float]
+
+
+class Camera(TypedDict):
+    position: Vector
+    focal_point: Vector
+    view_up: Vector
+    parallel_scale: NotRequired[float]
+    view_angle: NotRequired[float]
+    zoom: NotRequired[float]
+    parallel_projection: NotRequired[bool]
+    apply_scene_zoom: NotRequired[bool]
+    proxy_id: NotRequired[str]
+    pyvista_camera_position: NotRequired[list[Vector]]
+
+
+CameraView = tuple[Literal["camera"], Camera]
+ViewSpec = tuple[Literal["axis"], str] | tuple[Literal["direction"], Vector, Vector] | CameraView
+
 
 CAMERA_KEYS = {
     "name",
@@ -44,21 +68,22 @@ def _name(text: str) -> str:
     return label
 
 
-def float_tuple(raw, expected: int | None = None) -> tuple[float, ...]:
+def _vector(raw: object) -> Vector:
     if isinstance(raw, str):
         raw = [part for part in re.split(r"[, ]+", raw.strip()) if part]
+    if not isinstance(raw, (list, tuple)) or len(raw) != 3:
+        raise ValueError(f"Expected a three-component camera vector, got {raw!r}")
     try:
-        values = tuple(float(part) for part in raw)
+        values = float(raw[0]), float(raw[1]), float(raw[2])
     except (ValueError, TypeError) as exc:
         raise ValueError(f"invalid camera vector {raw!r}") from exc
-    if expected is not None and len(values) != expected:
-        raise ValueError(f"expected {expected} values, got {len(values)}")
-    if not all(math.isfinite(value) for value in values):
+    if not all(map(math.isfinite, values)):
         raise ValueError("camera vectors must be finite")
     return values
 
 
-def pyvista_camera_position_tuple(raw) -> tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...]]:
+def pyvista_camera_position_tuple(raw: object) -> tuple[Vector, Vector, Vector]:
+    pieces: object
     if isinstance(raw, str):
         pieces = [piece.strip() for piece in raw.split(";") if piece.strip()]
     else:
@@ -66,47 +91,49 @@ def pyvista_camera_position_tuple(raw) -> tuple[tuple[float, ...], tuple[float, 
     if not isinstance(pieces, (tuple, list)) or len(pieces) != 3:
         raise ValueError("PyVista camera_position must contain position, focal_point, and view_up")
     return (
-        float_tuple(pieces[0], 3),
-        float_tuple(pieces[1], 3),
-        float_tuple(pieces[2], 3),
+        _vector(pieces[0]),
+        _vector(pieces[1]),
+        _vector(pieces[2]),
     )
 
 
-def camera_view_spec(raw: dict) -> tuple[str, dict[str, Any]]:
+def camera_view_spec(raw: Mapping[str, object]) -> CameraView:
     pyvista_camera_position = raw.get("pyvista_camera_position", raw.get("camera_position"))
     if pyvista_camera_position is not None:
         position, focal_point, view_up = pyvista_camera_position_tuple(pyvista_camera_position)
     else:
-        position = float_tuple(raw.get("position", raw.get("CameraPosition")), 3)
-        focal_point = float_tuple(raw.get("focal_point", raw.get("CameraFocalPoint", raw.get("focalPoint"))), 3)
-        view_up = float_tuple(raw.get("view_up", raw.get("CameraViewUp", raw.get("viewUp", (0, 1, 0)))), 3)
-    camera: dict[str, Any] = {
+        position = _vector(raw.get("position", raw.get("CameraPosition")))
+        focal_point = _vector(raw.get("focal_point", raw.get("CameraFocalPoint", raw.get("focalPoint"))))
+        view_up = _vector(raw.get("view_up", raw.get("CameraViewUp", raw.get("viewUp", (0, 1, 0)))))
+    camera: Camera = {
         "position": position,
         "focal_point": focal_point,
         "view_up": view_up,
     }
-    for source_key, target_key in (
-        ("parallel_scale", "parallel_scale"),
-        ("CameraParallelScale", "parallel_scale"),
-        ("view_angle", "view_angle"),
-        ("CameraViewAngle", "view_angle"),
-        ("zoom", "zoom"),
-    ):
-        if source_key in raw and raw[source_key] is not None:
-            camera[target_key] = float(raw[source_key])
-    for source_key, target_key in (
-        ("parallel_projection", "parallel_projection"),
-        ("CameraParallelProjection", "parallel_projection"),
-        ("apply_scene_zoom", "apply_scene_zoom"),
-    ):
-        if source_key in raw and raw[source_key] is not None:
-            camera[target_key] = boolean(raw[source_key])
-    for key in ("parallel_scale", "zoom", "view_angle"):
-        if key in camera and (not math.isfinite(camera[key]) or camera[key] <= 0):
-            raise ValueError(f"camera {key} must be finite and positive")
-    if camera.get("view_angle", 30) >= 180:
-        raise ValueError("camera view_angle must be below 180 degrees")
-    if not np.any(np.cross(np.subtract(position, focal_point), view_up)):
+    for key, alias in (("parallel_scale", "CameraParallelScale"), ("view_angle", "CameraViewAngle"), ("zoom", "zoom")):
+        value = raw.get(key, raw.get(alias))
+        if value is None:
+            continue
+        number = finite_number(value)
+        if number <= 0:
+            raise ValueError(f"camera {key} must be positive")
+        if key == "parallel_scale":
+            camera["parallel_scale"] = number
+        elif key == "view_angle":
+            if number >= 180:
+                raise ValueError("camera view_angle must be below 180 degrees")
+            camera["view_angle"] = number
+        else:
+            camera["zoom"] = number
+    projection = raw.get("parallel_projection", raw.get("CameraParallelProjection"))
+    if projection is not None:
+        camera["parallel_projection"] = boolean(projection)
+    if raw.get("apply_scene_zoom") is not None:
+        camera["apply_scene_zoom"] = boolean(raw["apply_scene_zoom"])
+    direction = np.subtract(position, focal_point)
+    # The sine of the angle is independent of the coordinate units.
+    scale = math.hypot(*direction) * math.hypot(*view_up)
+    if not math.isfinite(scale) or math.hypot(*np.cross(direction, view_up)) <= 1e-10 * scale:
         raise ValueError("camera position, focal point and up vector must define a view")
     return ("camera", camera)
 
@@ -122,7 +149,7 @@ def _xml_values(prop: ET.Element) -> list[str]:
     return [prop.attrib["value"]] if "value" in prop.attrib else []
 
 
-def paraview_cameras(path: Path) -> dict[str, dict]:
+def paraview_cameras(path: Path) -> dict[str, Camera]:
     """Read the registered view names, retaining proxy IDs for older render configs."""
     try:
         root = ET.parse(path).getroot()
@@ -133,7 +160,7 @@ def paraview_cameras(path: Path) -> dict[str, dict]:
         for item in root.findall(".//ProxyCollection[@name='views']/Item")
         if item.get("id") and item.get("name")
     }
-    cameras: dict[str, dict] = {}
+    cameras: dict[str, Camera] = {}
     for proxy in root.iter("Proxy"):
         if proxy.find("Property[@name='CameraPosition']") is None:
             continue
@@ -142,7 +169,7 @@ def paraview_cameras(path: Path) -> dict[str, dict]:
         name = _name(label or proxy_id or f"paraview_{len(cameras) + 1}")
         if name in cameras:
             raise ValueError(f"duplicate ParaView camera name {name!r}")
-        raw: dict[str, Any] = {}
+        raw: dict[str, object] = {}
         for prop in proxy.findall("Property"):
             key = prop.get("name", "")
             if key in {
@@ -159,14 +186,14 @@ def paraview_cameras(path: Path) -> dict[str, dict]:
         _, camera = camera_view_spec(raw)
         if proxy_id and proxy_id != name:
             camera["proxy_id"] = proxy_id
-        camera["pyvista_camera_position"] = [camera[k] for k in ("position", "focal_point", "view_up")]
+        camera["pyvista_camera_position"] = [camera["position"], camera["focal_point"], camera["view_up"]]
         cameras[name] = camera
     if not cameras:
         raise ValueError(f"no cameras found in {path}")
     return cameras
 
 
-def parse_json_camera_views(config: dict) -> dict[str, tuple]:
+def parse_json_camera_views(config: Mapping[str, object]) -> dict[str, CameraView]:
     if "camera_views" in config and "cameras" in config:
         raise ValueError("Use either camera_views or cameras")
     raw_views = config.get("camera_views", config.get("cameras"))
@@ -182,7 +209,7 @@ def parse_json_camera_views(config: dict) -> dict[str, tuple]:
         entries = list(raw_views.items())
     else:
         raise ValueError("camera_views/cameras must be an object or list")
-    views: dict[str, tuple] = {}
+    views: dict[str, CameraView] = {}
     for name, raw in entries:
         if not isinstance(raw, dict):
             raise ValueError(f"expected an object for camera {name!r}")
@@ -198,7 +225,7 @@ def parse_json_camera_views(config: dict) -> dict[str, tuple]:
     return views
 
 
-def load_camera_views_from_path(path: Path) -> dict[str, tuple]:
+def load_camera_views_from_path(path: Path) -> dict[str, CameraView]:
     if path.suffix.lower() == ".json":
         config = read_object(path)
     else:
@@ -207,12 +234,14 @@ def load_camera_views_from_path(path: Path) -> dict[str, tuple]:
 
 
 def register_camera_views(
-    config: dict | None = None, base_dir: Path | None = None, camera_file: str = ""
-) -> dict[str, tuple]:
+    config: Mapping[str, object] | None = None, base_dir: Path | None = None, camera_file: str = ""
+) -> dict[str, CameraView]:
     config = config or {}
     views = {}
     for filename in (camera_file, config.get("camera_file")):
         if filename:
+            if not isinstance(filename, (str, Path)):
+                raise ValueError("camera_file must be a path")
             path = Path(filename).expanduser()
             views.update(load_camera_views_from_path(base_dir / path if base_dir else path))
     if "camera_views" in config or "cameras" in config:
@@ -220,9 +249,9 @@ def register_camera_views(
     return views
 
 
-def set_view(plotter, view_spec, zoom: float, body_diameter: float = 1.0) -> None:
-    mode = view_spec[0]
-    if mode == "axis":
+def set_view(plotter: pv.Plotter, view_spec: ViewSpec, zoom: float, body_diameter: float = 1.0) -> None:
+    zoom_camera: Callable[[float], None] = plotter.camera.zoom
+    if view_spec[0] == "axis":
         view_name = view_spec[1]
         if view_name == "xy":
             plotter.view_xy()
@@ -234,7 +263,7 @@ def set_view(plotter, view_spec, zoom: float, body_diameter: float = 1.0) -> Non
             plotter.view_isometric()
         else:
             raise ValueError(f"unknown axis view: {view_name}")
-    elif mode == "direction":
+    elif view_spec[0] == "direction":
         direction = np.asarray(view_spec[1], dtype=float)
         viewup = tuple(float(x) for x in view_spec[2])
         direction /= np.linalg.norm(direction)
@@ -243,7 +272,7 @@ def set_view(plotter, view_spec, zoom: float, body_diameter: float = 1.0) -> Non
         span = np.linalg.norm([xmax - xmin, ymax - ymin, zmax - zmin])
         distance = max(span, body_diameter) * 1.8
         plotter.camera_position = [tuple(center + direction * distance), tuple(center), viewup]
-    elif mode == "camera":
+    elif view_spec[0] == "camera":
         camera = view_spec[1]
         plotter.camera_position = [
             tuple(camera["position"]),
@@ -257,16 +286,16 @@ def set_view(plotter, view_spec, zoom: float, body_diameter: float = 1.0) -> Non
         if "view_angle" in camera:
             plotter.camera.view_angle = float(camera["view_angle"])
         if "zoom" in camera:
-            plotter.camera.zoom(float(camera["zoom"]))
+            zoom_camera(float(camera["zoom"]))
         if camera.get("apply_scene_zoom", False):
-            plotter.camera.zoom(zoom)
+            zoom_camera(zoom)
         return
     else:
-        raise ValueError(f"unknown view mode: {mode}")
-    plotter.camera.zoom(zoom)
+        raise ValueError(f"unknown view mode: {view_spec[0]}")
+    zoom_camera(zoom)
 
 
-def camera_record(view_spec) -> dict:
+def camera_record(view_spec: ViewSpec) -> dict[str, object]:
     if view_spec[0] != "camera":
         return {"mode": view_spec[0]}
     return {

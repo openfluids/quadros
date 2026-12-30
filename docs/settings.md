@@ -6,7 +6,7 @@ Scene values take precedence over settings. Settings take precedence over enviro
 For a single top-level `field` and `iso` or a simple `--field` and `--iso` request, the
 defaults are `"iso"` and `"fullhd"`. The tables show the defaults for legacy batches.
 
-<!-- Generated with python docs/settings_reference.py > docs/settings.md -->
+<!-- Generated with PYTHONPATH=src python docs/settings_reference.py > docs/settings.md -->
 
 ## Scene defaults and geometry
 

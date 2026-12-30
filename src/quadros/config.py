@@ -10,10 +10,11 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import TypeVar, overload
 
+from .camera import ViewSpec
 from .fields import canonical_field_name, expand_field_names, resolve_field_name
 from .settings import GRADIENT_KEYS, Smoothing, default_compositions
 from .settings import Settings as Settings
-from .validation import boolean, check_keys
+from .validation import boolean, check_keys, finite_number
 
 RESOLUTION_PRESETS = {
     "hd": (1280, 720),
@@ -39,7 +40,7 @@ RESOLUTION_CANONICAL_LABELS = {
     "2160p": "4k",
 }
 
-BUILTIN_VIEWS = {
+BUILTIN_VIEWS: dict[str, ViewSpec] = {
     # Flow convention: x streamwise, y vertical, z spanwise.
     "top": ("axis", "xz"),
     "side": ("axis", "xy"),
@@ -124,7 +125,7 @@ class RenderCase:
     object_name: str
 
 
-def clean_label(text: str) -> str:
+def clean_label(text: object) -> str:
     if not isinstance(text, str):
         raise ValueError("Labels must be strings")
     label = re.sub(r"[^A-Za-z0-9_.-]+", "_", text).strip("_")
@@ -134,15 +135,16 @@ def clean_label(text: str) -> str:
 
 
 def value_label(value: float) -> str:
-    if abs(value) < 1e-14:
+    if value == 0:
         return "0"
     prefix = "p" if value > 0 else "m"
-    body = f"{abs(value):g}".replace(".", "p").replace("+", "").replace("-", "")
+    # repr preserves the exact float, including tiny values and the exponent sign.
+    body = repr(abs(value)).removesuffix(".0").replace(".", "p").replace("+", "p").replace("-", "m")
     return f"{prefix}{body}"
 
 
 def parse_roi(
-    settings: Settings, text: str, upstream_d: float, downstream_d: float, radius_d: float
+    settings: Settings, text: object, upstream_d: float, downstream_d: float, radius_d: float
 ) -> tuple[float, float, float, float, float, float] | None:
     text = str(text).strip().lower()
     if text in {"none", "full", "all", "0", "false"}:
@@ -173,7 +175,7 @@ def parse_roi(
     return values
 
 
-def parse_resolutions(text, settings: Settings) -> tuple[RenderResolution, ...]:
+def parse_resolutions(text: object, settings: Settings) -> tuple[RenderResolution, ...]:
     presets = {**RESOLUTION_PRESETS, "custom": (settings.image.window_width, settings.image.window_height)}
     if isinstance(text, list) and len(text) == 2 and all(type(v) is int for v in text):
         if min(text) < 1:
@@ -206,8 +208,10 @@ def parse_resolutions(text, settings: Settings) -> tuple[RenderResolution, ...]:
     return tuple(resolutions)
 
 
-def group_resolutions_by_aspect(resolution_set: tuple[RenderResolution, ...]):
-    groups = defaultdict(list)
+def group_resolutions_by_aspect(
+    resolution_set: tuple[RenderResolution, ...],
+) -> tuple[tuple[RenderResolution, ...], ...]:
+    groups: defaultdict[float, list[RenderResolution]] = defaultdict(list)
     for resolution in resolution_set:
         width = resolution.width * resolution.scale
         height = resolution.height * resolution.scale
@@ -215,7 +219,7 @@ def group_resolutions_by_aspect(resolution_set: tuple[RenderResolution, ...]):
     return tuple(tuple(group) for group in groups.values())
 
 
-def csv_list(value, default: str) -> tuple[str, ...]:
+def csv_list(value: object, default: str) -> tuple[str, ...]:
     if value is None:
         value = default
     if isinstance(value, str):
@@ -256,7 +260,7 @@ def parse_setting_map(raw: object, value_parser: Callable[[str], object] = str) 
     return mapping
 
 
-def parse_compositions(raw, settings: Settings) -> tuple[CompositionSpec, ...]:
+def parse_compositions(raw: object, settings: Settings) -> tuple[CompositionSpec, ...]:
     if raw is None:
         return ()
     if isinstance(raw, str):
@@ -308,7 +312,7 @@ def parse_compositions(raw, settings: Settings) -> tuple[CompositionSpec, ...]:
     return tuple(compositions)
 
 
-def scene_from_dict(raw: dict, settings: Settings) -> SceneSpec:
+def scene_from_dict(raw: Mapping[str, object], settings: Settings) -> SceneSpec:
     name = clean_label(raw.get("name", "scene"))
     iso_text = raw.get("iso_specs", settings.iso_specs_text)
     if isinstance(iso_text, (list, tuple)):
@@ -316,9 +320,9 @@ def scene_from_dict(raw: dict, settings: Settings) -> SceneSpec:
     roi_bounds = parse_roi(
         settings,
         raw.get("roi", settings.roi_text),
-        float(raw.get("roi_upstream_d", settings.roi_upstream_d)),
-        float(raw.get("roi_downstream_d", settings.roi_downstream_d)),
-        float(raw.get("roi_radius_d", settings.roi_radius_d)),
+        finite_number(raw.get("roi_upstream_d", settings.roi_upstream_d)),
+        finite_number(raw.get("roi_downstream_d", settings.roi_downstream_d)),
+        finite_number(raw.get("roi_radius_d", settings.roi_radius_d)),
     )
 
     return SceneSpec(
@@ -330,7 +334,7 @@ def scene_from_dict(raw: dict, settings: Settings) -> SceneSpec:
         view_names=csv_list(raw.get("views"), settings.view_names_text),
         resolutions=parse_resolutions(raw.get("resolutions", settings.image.resolution_presets_text), settings),
         roi_bounds=roi_bounds,
-        camera_zoom=float(raw.get("camera_zoom", settings.camera_zoom)),
+        camera_zoom=finite_number(raw.get("camera_zoom", settings.camera_zoom)),
         show_bounds=boolean(raw.get("show_bounds", settings.show_bounds)),
         use_scene_subdir=boolean(raw.get("use_scene_subdir", settings.scene_subdirs)),
         smoothing=settings.smoothing.for_scene(raw),
@@ -338,7 +342,7 @@ def scene_from_dict(raw: dict, settings: Settings) -> SceneSpec:
 
 
 def style_map_candidates(field: str, value: float) -> tuple[str, ...]:
-    sign = "0" if abs(value) < 1e-14 else ("+" if value > 0 else "-")
+    sign = "0" if value == 0 else ("+" if value > 0 else "-")
     label = value_label(value)
     field = canonical_field_name(field)
     names = (field, *FIELD_STYLE_ALIASES.get(field, ()))
@@ -356,7 +360,7 @@ def style_map_candidates(field: str, value: float) -> tuple[str, ...]:
     return tuple(candidates)
 
 
-def lookup_style_setting(mapping: dict, field: str, value: float):
+def lookup_style_setting(mapping: Mapping[str, _Setting], field: str, value: float) -> _Setting | None:
     for key in style_map_candidates(field, value):
         if key in mapping:
             return mapping[key]
@@ -382,7 +386,7 @@ def auto_iso_color(settings: Settings, field: str, value: float, color_map: dict
         ("p", 1): "#E377C2",
         ("speed", 1): "#17BECF",
     }
-    sign = 0 if abs(value) < 1e-14 else (1 if value > 0 else -1)
+    sign = 0 if value == 0 else (1 if value > 0 else -1)
     return colors.get((field, sign), colors.get((field, 1), "#5B8FF9"))
 
 
@@ -401,7 +405,7 @@ def parse_iso_specs(
     allow_empty: bool = False,
     *,
     settings: Settings | None = None,
-    aliases: dict | None = None,
+    aliases: Mapping[str, str] | None = None,
 ) -> tuple[IsoSpec, ...]:
     settings = settings or Settings()
     specs: list[IsoSpec] = []
@@ -446,8 +450,8 @@ def parse_iso_specs(
     return tuple(specs)
 
 
-def group_iso_specs(specs: tuple[IsoSpec, ...]):
-    grouped = defaultdict(list)
+def group_iso_specs(specs: tuple[IsoSpec, ...]) -> dict[str, list[IsoSpec]]:
+    grouped: defaultdict[str, list[IsoSpec]] = defaultdict(list)
     for spec in specs:
         grouped[spec.field].append(spec)
     return grouped
@@ -505,7 +509,7 @@ SCENE_KEYS = COMPOSITION_KEYS | {
 
 
 def load_scenes(
-    config: dict, settings: Settings, field_name: str | None = None, iso: float | None = None
+    config: Mapping[str, object], settings: Settings, field_name: str | None = None, iso: float | None = None
 ) -> tuple[SceneSpec, ...]:
     check_keys(config, GLOBAL_KEYS | SCENE_KEYS, "config")
     raw = config.get("scenes")

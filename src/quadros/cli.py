@@ -60,7 +60,11 @@ def cmd_render(args: argparse.Namespace) -> int:
         parent = args.case_dir
     else:
         raw = args.snapshot
-        snapshots = [Path(raw)] if Path(raw).exists() or not glob.has_magic(raw) else sorted(map(Path, glob.glob(raw)))
+        snapshots = (
+            [Path(raw)]
+            if Path(raw).exists() or not glob.has_magic(raw)
+            else sorted(map(Path, glob.glob(raw, recursive=True)))
+        )
         parent = snapshots[0].parent if snapshots else Path(raw).parent
         if not args.out and (glob.has_magic(str(parent)) or any(p.parent != parent for p in snapshots)):
             raise ValueError("Set --out when matching snapshots across directories")
@@ -146,7 +150,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        return args.func(args)
+        return int(args.func(args))
     except (ValueError, RuntimeError, ImportError, OSError, ArithmeticError, TypeError) as exc:
         if args.debug:
             raise

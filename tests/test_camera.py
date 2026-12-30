@@ -36,15 +36,17 @@ def test_camera_roundtrip(tmp_path: Path) -> None:
     views = load_camera_views_from_path(state)
     assert views == register_camera_views({"camera_file": "camera.json"}, tmp_path)
     assert views["17"] == views["Wake_view"]
-    assert camera_record(views["17"]) == {
-        "mode": "camera",
+    record = camera_record(views["17"])
+    assert record["mode"] == "camera"
+    assert record["parallel_projection"] is True
+    for key, expected in {
         "position": [2, 3, 4],
         "focal_point": [1, 0, 0],
         "view_up": [0, 0, 1],
-        "parallel_projection": True,
         "parallel_scale": 2.5,
         "view_angle": 45,
-    }
+    }.items():
+        assert record[key] == pytest.approx(expected, abs=1e-12, rel=1e-12)
     assert register_camera_views() == {}
 
 
@@ -70,3 +72,12 @@ def test_reject_invalid_vectors(position: str) -> None:
     camera = {"position": position, "focal_point": "0,0,0", "view_up": "0,1,0"}
     with pytest.raises(ValueError, match="camera"):
         register_camera_views({"camera_views": {"case": camera}})
+
+
+@pytest.mark.parametrize("scale", [1e-6, 1.0, 1e6])
+def test_camera_rejects_nearly_parallel_up_at_any_scale(scale: float) -> None:
+    camera = {"position": [scale, 0, 0], "focal_point": [0, 0, 0], "view_up": [scale, scale * 1e-12, 0]}
+    with pytest.raises(ValueError, match="up vector"):
+        register_camera_views({"camera_views": {"flat": camera}})
+    camera["view_up"] = [0, scale, 0]
+    assert "valid" in register_camera_views({"camera_views": {"valid": camera}})

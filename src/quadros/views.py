@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -13,7 +14,7 @@ from typing import TypedDict
 import pyvista as pv
 from PIL import Image
 
-from .camera import set_view
+from .camera import ViewSpec, set_view
 from .config import (
     Frame,
     IsoSpec,
@@ -26,13 +27,16 @@ from .config import (
     iso_summary,
 )
 
+MetadataValue = str | float
+ImageRecord = dict[str, str | float | None | list[dict[str, object]]]
+
 
 class RunLogger:
-    def __init__(self, log_path: Path, events_path: Path):
+    def __init__(self, log_path: Path, events_path: Path) -> None:
         self.log_handle = log_path.open("w", encoding="utf-8")
         self.events_handle = events_path.open("w", encoding="utf-8")
         self.run_start = time.perf_counter()
-        self.timings: list[dict] = []
+        self.timings: list[dict[str, MetadataValue]] = []
 
     def close(self) -> None:
         self.log_handle.close()
@@ -41,7 +45,7 @@ class RunLogger:
     def _timestamp(self) -> str:
         return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
-    def event(self, event_type: str, **metadata) -> None:
+    def event(self, event_type: str, **metadata: MetadataValue) -> None:
         record = {
             "ts": self._timestamp(),
             "elapsed_s": round(time.perf_counter() - self.run_start, 6),
@@ -57,26 +61,27 @@ class RunLogger:
         self.log_handle.flush()
 
     @contextmanager
-    def timed(self, label: str, **metadata):
+    def timed(self, label: str, **metadata: MetadataValue) -> Iterator[None]:
         start = time.perf_counter()
         self.event("timer_start", label=label, **metadata)
         try:
             yield
         finally:
             seconds = time.perf_counter() - start
-            record = {"label": label, "seconds": seconds, **metadata}
+            record: dict[str, MetadataValue] = {"label": label, "seconds": seconds, **metadata}
             self.timings.append(record)
             self.info(f"{label}: {seconds:.3f} s")
             self.event("timer_done", **record)
 
 
-def make_body_mesh(object_name: str, settings: Settings):
+def make_body_mesh(object_name: str, settings: Settings) -> pv.PolyData | None:
     cx, cy, cz = settings.body_center
     radius = settings.body_diameter / 2.0
     if object_name == "cube":
-        return pv.Cube(
+        cube: pv.PolyData = pv.Cube(
             bounds=(cx - radius, cx + radius, cy - radius, cy + radius, cz - radius, cz + radius)
         ).triangulate()
+        return cube
     if object_name == "sphere":
         return pv.Sphere(radius=radius, center=settings.body_center, theta_resolution=96, phi_resolution=48)
     return None
@@ -128,7 +133,7 @@ class Snapshot:
     case: RenderCase
     settings: Settings
     logger: RunLogger
-    views: dict
+    views: dict[str, ViewSpec]
     body: pv.PolyData | None
     time: float
     istep: int
@@ -137,7 +142,9 @@ class Snapshot:
 Layers = tuple[tuple[IsoSpec, pv.PolyData], ...]
 
 
-def _draw(plotter, snapshot: Snapshot, scene: SceneSpec, frame: Frame, layers: Layers, view_label: str) -> None:
+def _draw(
+    plotter: pv.Plotter, snapshot: Snapshot, scene: SceneSpec, frame: Frame, layers: Layers, view_label: str
+) -> None:
     style = snapshot.settings.appearance
     case = snapshot.case
     body = snapshot.body
@@ -225,17 +232,21 @@ def _draw(plotter, snapshot: Snapshot, scene: SceneSpec, frame: Frame, layers: L
     set_view(plotter, snapshot.views[view_label], scene.camera_zoom, snapshot.settings.body_diameter)
 
 
-def render_view(snapshot: Snapshot, scene: SceneSpec, frame: Frame, layers: Layers, view_label: str) -> list[dict]:
+def render_view(
+    snapshot: Snapshot, scene: SceneSpec, frame: Frame, layers: Layers, view_label: str
+) -> list[ImageRecord]:
     settings = snapshot.settings
     case = snapshot.case
     logger = snapshot.logger
     image_kind = "composition" if frame.composition else "single_iso"
     image_records = []
     primary_spec = frame.layers[0]
-    layer_records = [
+    layer_records: list[dict[str, object]] = [
         {**asdict(spec), "points": int(surface.n_points), "cells": int(surface.n_cells)} for spec, surface in layers
     ]
-    context = dict(scene=scene.name, image=frame.label, view=view_label, layers=len(layers), image_kind=image_kind)
+    context: dict[str, MetadataValue] = dict(
+        scene=scene.name, image=frame.label, view=view_label, layers=len(layers), image_kind=image_kind
+    )
     for aspect_group in group_resolutions_by_aspect(frame.resolutions):
         render_resolution = max(aspect_group, key=lambda item: item.width * item.height * item.scale**2)
         with logger.timed("render_view", render_resolution=render_resolution.label, **context):
@@ -261,7 +272,7 @@ def render_view(snapshot: Snapshot, scene: SceneSpec, frame: Frame, layers: Laye
             if not size:
                 raise RuntimeError(f"failed to write {output}")
             relative = str(output.relative_to(case.output_dir.parent))
-            record = {
+            record: ImageRecord = {
                 "path_relative_to_output_root": relative,
                 "bytes": size,
                 "image_format": settings.image.extension,

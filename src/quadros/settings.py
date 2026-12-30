@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import math
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Literal, TypeVar
 
 from .gradients import GradientOptions
-from .validation import boolean, check_keys
+from .validation import boolean, check_keys, finite_number
 
 
 def default_config() -> Path | None:
@@ -25,7 +26,10 @@ def default_compositions() -> str:
     return os.getenv("NEK_COMPOSITIONS", "")
 
 
-def _option(default, env: str):
+_T = TypeVar("_T")
+
+
+def _option(default: _T, env: str) -> _T:
     return field(default=default, metadata={"env": env})
 
 
@@ -41,7 +45,9 @@ class ImageSettings:
     high_res_subdir_min_width: int = _option(2560, "PYVISTA_HIGH_RES_SUBDIR_MIN_WIDTH")
     high_res_subdir_min_height: int = _option(1440, "PYVISTA_HIGH_RES_SUBDIR_MIN_HEIGHT")
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
+        if not 0 <= self.image_quality <= 100:
+            raise ValueError("image_quality must be in [0,100]")
         if not 0 <= self.png_compress_level <= 9:
             raise ValueError("PNG compression must be in [0,9]")
         if min(self.window_width, self.window_height, self.resolution_scale) <= 0:
@@ -56,14 +62,14 @@ class ImageSettings:
 
 @dataclass(frozen=True)
 class SurfaceSettings:
-    contour_method: str = _option("contour", "NEK_CONTOUR_METHOD")
+    contour_method: Literal["contour"] = _option("contour", "NEK_CONTOUR_METHOD")
     contour_compute_normals: bool = _option(True, "NEK_CONTOUR_COMPUTE_NORMALS")
     contour_compute_gradients: bool = _option(False, "NEK_CONTOUR_COMPUTE_GRADIENTS")
     contour_compute_scalars: bool = _option(True, "NEK_CONTOUR_COMPUTE_SCALARS")
     surface_clean: bool = _option(True, "NEK_SURFACE_CLEAN")
     surface_clean_tolerance: float = _option(1e-10, "NEK_SURFACE_CLEAN_TOLERANCE")
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.contour_method != "contour":
             raise ValueError("Nek elements require contour_method=contour")
 
@@ -79,13 +85,13 @@ class Smoothing:
     surface_smooth_boundary: bool = _option(True, "NEK_SURFACE_SMOOTH_BOUNDARY")
     surface_smooth_feature: bool = _option(False, "NEK_SURFACE_SMOOTH_FEATURE")
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.surface_smooth_method not in {"none", "laplacian", "taubin"}:
             raise ValueError(f"Unknown surface_smooth_method {self.surface_smooth_method!r}")
         if self.surface_smooth_iterations < 0:
             raise ValueError("Expected nonnegative smoothing iterations")
 
-    def for_scene(self, scene: dict) -> Smoothing:
+    def for_scene(self, scene: Mapping[str, object]) -> Smoothing:
         return replace(self, **_values(self, scene))
 
 
@@ -127,7 +133,14 @@ class Appearance:
     light_fill: float = _option(0.4, "NEK_LIGHT_FILL")
     light_rim: float = _option(0.75, "NEK_LIGHT_RIM")
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
+        if self.centerline:
+            try:
+                start, end = self.centerline.split(",")
+                finite_number(start)
+                finite_number(end)
+            except ValueError as exc:
+                raise ValueError("centerline requires two finite endpoints separated by a comma") from exc
         if not 0 <= self.iso_opacity <= 1:
             raise ValueError("Opacity must be in [0,1]")
         if self.anti_aliasing not in {"", "0", "false", "none", "msaa", "ssaa", "fxaa"}:
@@ -158,7 +171,7 @@ class Settings:
     appearance: Appearance = Appearance()
     gradient_options: GradientOptions | None = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.body_object not in {"cube", "sphere", "none", "auto"}:
             raise ValueError("body must be cube, sphere, none or auto")
         if len(self.body_center) != 3 or not all(map(math.isfinite, self.body_center)):
@@ -167,11 +180,11 @@ class Settings:
             raise ValueError("body_diameter must be positive")
 
     @classmethod
-    def from_env(cls, overrides: dict | None = None, *, simple: bool = False) -> Settings:
+    def from_env(cls, overrides: Mapping[str, object] | None = None, *, simple: bool = False) -> Settings:
         env = os.environ
         options = dict(overrides or {})
         check_keys(options, OPTIONS.keys(), "settings")
-        values: dict[str, Any] = {}
+        values: dict[str, object] = {}
         if simple:
             values.update(view_names_text="iso", resolution_presets_text="fullhd")
         if "NEK_ISO_FIELD" in env or "NEK_ISO_VALUE" in env:
@@ -208,7 +221,7 @@ OPTIONS = {
 } | GRADIENT_KEYS
 
 
-def _gradients(values: dict) -> GradientOptions | None:
+def _gradients(values: Mapping[str, object]) -> GradientOptions | None:
     averaging = values.get("gradient_averaging", "off")
     weight = str(averaging).strip().lower()
     if weight not in {"count", "mass"}:
@@ -216,14 +229,17 @@ def _gradients(values: dict) -> GradientOptions | None:
             return None
         weight = os.getenv("NEK_GRADIENT_AVERAGE_WEIGHT", "count").strip().lower()
     return GradientOptions(
-        tolerance=float(values.get("gradient_tolerance", GradientOptions.tolerance)),
-        margin=float(values.get("gradient_margin", GradientOptions.margin)),
+        tolerance=finite_number(values.get("gradient_tolerance", GradientOptions.tolerance)),
+        margin=finite_number(values.get("gradient_margin", GradientOptions.margin)),
         weight=weight,
     )
 
 
-def _values(group, values: dict) -> dict:
-    result = {}
+def _values(
+    group: type[Settings | ImageSettings | SurfaceSettings | Smoothing | Appearance] | Smoothing,
+    values: Mapping[str, object],
+) -> dict[str, Any]:
+    result: dict[str, Any] = {}
     for item in fields(group):
         key = item.name
         if key not in values or "env" not in item.metadata:
@@ -232,23 +248,27 @@ def _values(group, values: dict) -> dict:
         if raw is None:
             raise ValueError(f"{key} cannot be null")
         if key == "body_center":
-            raw = tuple(float(v) for v in (raw.split(",") if isinstance(raw, str) else raw))
+            coordinates = raw.split(",") if isinstance(raw, str) else raw
+            if not isinstance(coordinates, (list, tuple)):
+                raise ValueError("body_center must contain three finite coordinates")
+            raw = tuple(finite_number(v) for v in coordinates)
         elif isinstance(item.default, bool):
             raw = boolean(raw)
-        else:
-            converter: Callable = type(item.default)
-            if isinstance(item.default, int) and isinstance(raw, (float, bool)):
+        elif isinstance(item.default, int):
+            if isinstance(raw, bool) or not isinstance(raw, (str, int)):
                 raise ValueError(f"{key} must be an integer")
-            raw = converter(raw)
-        if isinstance(raw, float) and not math.isfinite(raw):
-            raise ValueError(f"{key} must be finite")
-        if key in {"anti_aliasing", "surface_smooth_method", "body_object", "contour_method", "image_format"}:
-            raw = raw.lower()
-        if key == "surface_smooth_method" and raw in {"", "0", "false", "off"}:
-            raw = "none"
-        if key == "image_format":
-            raw = raw.lstrip(".")
-            if raw == "jpg":
-                raw = "jpeg"
+            raw = int(raw)
+        elif isinstance(item.default, float):
+            raw = finite_number(raw)
+        else:
+            raw = str(raw)
+            if key in {"anti_aliasing", "surface_smooth_method", "body_object", "contour_method", "image_format"}:
+                raw = raw.lower()
+            if key == "surface_smooth_method" and raw in {"", "0", "false", "off"}:
+                raw = "none"
+            if key == "image_format":
+                raw = raw.lstrip(".")
+                if raw == "jpg":
+                    raw = "jpeg"
         result[key] = raw
     return result

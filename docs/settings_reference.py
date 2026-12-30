@@ -1,12 +1,16 @@
-"""Regenerate the settings table with python docs/settings_reference.py > docs/settings.md."""
+"""Regenerate from the project root with the project dependencies installed.
+
+PYTHONPATH=src python docs/settings_reference.py > docs/settings.md
+"""
 
 import json
+from collections.abc import Iterable
 from dataclasses import fields
 
 from quadros.settings import GRADIENT_KEYS, OPTION_GROUPS, OPTIONS
 
 
-def table(title, keys):
+def table(title: str, keys: Iterable[str]) -> None:
     print(f"\n## {title}\n")
     print("| JSON key | Default | Environment variable |")
     print("| --- | --- | --- |")
@@ -24,7 +28,7 @@ Scene values take precedence over settings. Settings take precedence over enviro
 For a single top-level `field` and `iso` or a simple `--field` and `--iso` request, the
 defaults are `"iso"` and `"fullhd"`. The tables show the defaults for legacy batches.
 
-<!-- Generated with python docs/settings_reference.py > docs/settings.md -->""")
+<!-- Generated with PYTHONPATH=src python docs/settings_reference.py > docs/settings.md -->""")
     titles = ("Scene defaults and geometry", "Image output", "Contour extraction", "Surface smoothing", "Appearance")
     for title, group in zip(titles, OPTION_GROUPS, strict=True):
         table(title, [item.name for item in fields(group) if "env" in item.metadata])

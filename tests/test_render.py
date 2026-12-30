@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import pyvista as pv
 from PIL import Image
 
 from quadros.cli import main
@@ -13,17 +14,17 @@ from quadros.manifests import inspect_manifest, verified_images
 from quadros.render import render_snapshots
 
 
-def scene(folder: Path, **overrides) -> Path:
+def scene(folder: Path, **overrides: object) -> Path:
     path = folder / "render.json"
     path.write_text(json.dumps({"field": "p", "iso": 0.25, "views": ["iso"], "resolution": [160, 128], **overrides}))
     return path
 
 
-def test_cli_batch_then_failed_retry(nek_case):
+def test_cli_batch_then_failed_retry(nek_case: Path) -> None:
     config = scene(nek_case)
     out = nek_case / "quadros"
 
-    def cli(*args):
+    def cli(*args: str | Path) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, "-m", "quadros", *args], text=True, capture_output=True)
 
     command = cli("render", str(nek_case / "cube0.f*"), "--config", config)
@@ -35,7 +36,7 @@ def test_cli_batch_then_failed_retry(nek_case):
     for path in original:
         with Image.open(path) as image:
             assert image.size == (160, 128)
-            assert any(low != high for low, high in image.getextrema())
+            assert any(channel.getextrema()[0] != channel.getextrema()[1] for channel in image.split())
     retry = cli("render", nek_case / "cube0.f00002", "--config", config, "--iso", "100")
     assert retry.returncode != 0 and "Traceback" not in retry.stderr
     assert cli("inspect", out).returncode != 0
@@ -46,7 +47,7 @@ def test_cli_batch_then_failed_retry(nek_case):
 @pytest.mark.parametrize(
     "updates",
     [
-        {"iso_specs": ["p=0.2500001,0.2500002"]},
+        {"iso_specs": ["p=0.25,0.25"]},
         {"iso_specs": ["p=0"], "views": ["iso", "iso"]},
         {"iso_specs": ["p=0"], "resolutions": ["hd", "720p"]},
         {"iso_specs": ["p=0"], "name": "..", "use_scene_subdir": True},
@@ -54,7 +55,7 @@ def test_cli_batch_then_failed_retry(nek_case):
         {"iso_specs": ["p=nan"]},
     ],
 )
-def test_invalid_destinations_fail_before_render(nek_case, updates):
+def test_invalid_destinations_fail_before_render(nek_case: Path, updates: dict[str, object]) -> None:
     config = nek_case / "bad.json"
     config.write_text(json.dumps({"scenes": [{"views": ["iso"], "resolutions": ["custom"], **updates}]}))
     out = nek_case / "out"
@@ -64,7 +65,7 @@ def test_invalid_destinations_fail_before_render(nek_case, updates):
     assert json.loads((out / "manifest_index.json").read_text())["status"] == "failed"
 
 
-def test_batch_rejects_duplicate_basenames_and_bad_header(nek_case, monkeypatch):
+def test_batch_rejects_duplicate_basenames_and_bad_header(nek_case: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     first = nek_case / "cube0.f00001"
     second = nek_case / "other" / first.name
     second.parent.mkdir()
@@ -81,7 +82,7 @@ def test_batch_rejects_duplicate_basenames_and_bad_header(nek_case, monkeypatch)
     assert [s["status"] for s in index["manifests"]] == ["skipped", "failed"]
 
 
-def test_repeated_calls_are_independent(nek_case, monkeypatch):
+def test_repeated_calls_are_independent(nek_case: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     source = nek_case / "cube0.f00001"
     a, b = nek_case / "a", nek_case / "b"
     config = scene(
@@ -105,12 +106,12 @@ def test_repeated_calls_are_independent(nek_case, monkeypatch):
     assert second["images"][0]["value"] == -0.5
 
 
-def test_explicit_optional_contour_and_empty_render(nek_case):
+def test_explicit_optional_contour_and_empty_render(nek_case: Path) -> None:
     config = nek_case / "optional.json"
     out = nek_case / "out"
     source = nek_case / "cube0.f00001"
 
-    def render(spec):
+    def render(spec: str) -> int:
         config.write_text(
             json.dumps({"skip_missing_iso": True, "iso_specs": spec, "views": ["front"], "resolution": [160, 128]})
         )
@@ -123,16 +124,16 @@ def test_explicit_optional_contour_and_empty_render(nek_case):
     assert len(list(out.rglob("*.png"))) == 1
 
 
-def test_legacy_batch_and_unlabelled_geometry(nek_case):
+def test_legacy_batch_and_unlabelled_geometry(nek_case: Path) -> None:
     (nek_case / "cube0.f00001").rename(nek_case / "wake.f00001")
     args = ["render-many", "--case-dir", str(nek_case), "--pattern", "wake.f*", "--config", str(scene(nek_case))]
     assert main(args) == 0
     manifest = json.loads(next(nek_case.rglob("*_render_manifest.json")).read_text())
     assert manifest["object_name"] == "none"
-    assert manifest["isocontours"][0]["bounds"] == pytest.approx([0.25, 0.25, -1, 1, -1, 1])
+    assert manifest["isocontours"][0]["bounds"] == pytest.approx([0.25, 0.25, -1, 1, -1, 1], abs=1e-6, rel=1e-7)
 
 
-def test_missing_reader_preserves_frames(nek_case, monkeypatch):
+def test_missing_reader_preserves_frames(nek_case: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     source = nek_case / "cube0.f00001"
     out = nek_case / "out"
     config = scene(nek_case)
@@ -162,7 +163,9 @@ def test_missing_reader_preserves_frames(nek_case, monkeypatch):
         {"camera_zoom": "nan"},
     ],
 )
-def test_bad_config_has_useful_cli_failure(nek_case, invalid, capsys):
+def test_bad_config_has_useful_cli_failure(
+    nek_case: Path, invalid: dict[str, object], capsys: pytest.CaptureFixture[str]
+) -> None:
     config = nek_case / "invalid.json"
     config.write_text(json.dumps(invalid))
     assert main(["render", str(nek_case / "cube0.f00001"), "--config", str(config)]) == 1
@@ -170,7 +173,7 @@ def test_bad_config_has_useful_cli_failure(nek_case, invalid, capsys):
     assert "quadros:" in message and "Traceback" not in message
 
 
-def test_no_geometry_uses_full_mesh(nek_case):
+def test_no_geometry_uses_full_mesh(nek_case: Path) -> None:
     from pymech.neksuite import readnek, writenek
 
     data = readnek(nek_case / "cube0.f00001")
@@ -181,12 +184,12 @@ def test_no_geometry_uses_full_mesh(nek_case):
     render_snapshots([source], scene(nek_case), out, body="none")
     record = json.loads(next(out.rglob("*_render_manifest.json")).read_text())
     assert record["scenes"][0]["roi_bounds"] is None
-    assert record["isocontours"][0]["bounds"][0] == pytest.approx(200.25)
+    assert record["isocontours"][0]["bounds"][0] == pytest.approx(200.25, abs=1e-6, rel=1e-7)
     with pytest.raises(RuntimeError, match="No p="):
         render_snapshots([source], scene(nek_case, roi="-1,1,-1,1,-1,1"), out, body="none")
 
 
-def test_explicit_composition_views_override_empty_scene_views(nek_case):
+def test_explicit_composition_views_override_empty_scene_views(nek_case: Path) -> None:
     config = nek_case / "comp.json"
     config.write_text(
         json.dumps(
@@ -206,7 +209,7 @@ def test_explicit_composition_views_override_empty_scene_views(nek_case):
     assert verified_images(nek_case / "out")[0]["composition_name"] == "pair"
 
 
-def test_invalid_cleanup_flag_marks_failed_attempt(nek_case, monkeypatch):
+def test_invalid_cleanup_flag_marks_failed_attempt(nek_case: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("NEK_CLEAN_SNAPSHOT_OUTPUT", "typo")
     with pytest.raises(ValueError, match="boolean"):
         render_snapshots([nek_case / "cube0.f00001"], scene(nek_case), nek_case / "out")
@@ -214,7 +217,7 @@ def test_invalid_cleanup_flag_marks_failed_attempt(nek_case, monkeypatch):
         inspect_manifest(nek_case / "out")
 
 
-def test_mixed_output_requires_choice_and_preserves_scene_schema(nek_case):
+def test_mixed_output_requires_choice_and_preserves_scene_schema(nek_case: Path) -> None:
     out = nek_case / "frames"
     config = scene(nek_case, views=["front", "side"])
     render_snapshots(sorted(nek_case.glob("*.f*")), config, out)
@@ -228,17 +231,16 @@ def test_mixed_output_requires_choice_and_preserves_scene_schema(nek_case):
     assert movie.stat().st_size > 0
 
 
-def test_failed_screenshot_closes_plotter(nek_case, monkeypatch):
-    import pyvista as pv
+def test_failed_screenshot_closes_plotter(nek_case: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
     closed = []
     original_close = pv.Plotter.close
 
-    def close(plotter):
+    def close(plotter: pv.Plotter) -> None:
         closed.append(True)
         return original_close(plotter)
 
-    def fail(*args, **kwargs):
+    def fail(*args: object, **kwargs: object) -> None:
         raise OSError("simulated screenshot failure")
 
     monkeypatch.setattr(pv.Plotter, "close", close)
@@ -247,3 +249,12 @@ def test_failed_screenshot_closes_plotter(nek_case, monkeypatch):
         render_snapshots([nek_case / "cube0.f00001"], scene(nek_case), nek_case / "out")
     assert closed
     assert not list(nek_case.rglob("*.png"))
+
+
+def test_recursive_glob_includes_nested_snapshots(nek_case: Path) -> None:
+    nested = nek_case / "set" / "run"
+    nested.mkdir(parents=True)
+    (nek_case / "cube0.f00002").rename(nested / "cube0.f00002")
+    out = nek_case / "out"
+    assert main(["render", str(nek_case / "**/cube0.f*"), "--config", str(scene(nek_case)), "--out", str(out)]) == 0
+    assert {image["istep"] for image in verified_images(out)} == {1, 2}

@@ -10,14 +10,14 @@ from tempfile import TemporaryDirectory
 
 from PIL import Image
 
-from .manifests import verified_images
+from .manifests import VerifiedImage, verified_manifest
 
 
 def _resolve_ffmpeg() -> str:
     try:
         from imageio_ffmpeg import get_ffmpeg_exe
 
-        return get_ffmpeg_exe()
+        return str(get_ffmpeg_exe())
     except (ImportError, RuntimeError, OSError):
         pass
     ffmpeg = shutil.which("ffmpeg")
@@ -106,14 +106,31 @@ def encode_manifest(
     """Select one frame per requested snapshot and sort by simulation step or time."""
     if composition is not None and (field is not None or value is not None):
         raise ValueError("choose either a composition or an individual isosurface")
-    images = verified_images(path)
-    filters = {"scene": scene, "view": view, "resolution": resolution, "composition_name": composition, "value": value}
+    with verified_manifest(path) as (images, _):
+        paths = _select_paths(images, scene, field, view, resolution, composition, value)
+        _encode(paths, out, fps)
+
+
+def _select_paths(
+    images: list[VerifiedImage],
+    scene: str | None,
+    field: str | None,
+    view: str | None,
+    resolution: str | None,
+    composition: str | None,
+    value: float | None,
+) -> list[Path]:
+    filters = {"scene": scene, "view": view, "resolution": resolution, "composition_name": composition}
     selected = []
     for frame in images:
         if (field is not None or value is not None) and frame.get("composition_name"):
             continue
         if field is not None and field not in (frame.get("field"), frame.get("requested_field")):
             continue
+        if value is not None:
+            level = frame.get("value")
+            if not isinstance(level, (int, float)) or not math.isclose(level, value, rel_tol=1e-12, abs_tol=0.0):
+                continue
         if all(v is None or frame.get(k) == v for k, v in filters.items()):
             selected.append(frame)
     if not selected:
@@ -139,10 +156,14 @@ def encode_manifest(
         steps = [img["istep"] for img in selected if img.get("istep") is not None]
         if len(set(steps)) != len(steps):
             raise ValueError("duplicate simulation step")
-        key = "istep" if len(steps) == len(selected) else "time"
-        if not all(isinstance(img.get(key), (float, int)) and math.isfinite(img[key]) for img in selected):
-            raise ValueError("every frame needs a simulation step or time")
-        if key == "time" and len({img[key] for img in selected}) != len(selected):
+        by_step = len(steps) == len(selected)
+        ordered: list[tuple[float, Path]] = []
+        for img in selected:
+            order = img["istep"] if by_step else img["time"]
+            if not isinstance(order, (float, int)) or not math.isfinite(order):
+                raise ValueError("every frame needs a simulation step or time")
+            ordered.append((order, Path(img["path"])))
+        if not by_step and len({order for order, _ in ordered}) != len(selected):
             raise ValueError("duplicate simulation time")
-        selected.sort(key=lambda img: img[key])
-    _encode([Path(img["path"]) for img in selected], out, fps)
+        return [path for _, path in sorted(ordered)]
+    return [Path(selected[0]["path"])]

@@ -5,18 +5,38 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import sys
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile, mkdtemp
 from types import TracebackType
-from typing import IO, Iterator
+from typing import NotRequired, TypedDict
 
-from .manifests import checked_frames, frame_path, load_manifest, source_name
+from .locking import output_lock
+from .manifests import Manifest, checked_frames, frame_path, load_manifest, records_for, source_name
 
 
-def _write_json(path: Path, data: dict) -> None:
+class _IndexEntry(TypedDict):
+    snapshot: str
+    status: str
+    images: int
+    error: NotRequired[str]
+    manifest: NotRequired[str]
+    manifest_relative_to_output_root: NotRequired[str]
+    expected_frames: NotRequired[int]
+    isocontours: NotRequired[int]
+    available_fields: NotRequired[list[str]]
+    skipped: NotRequired[list[Manifest]]
+
+
+class _Recovery(TypedDict):
+    work: str
+    files: dict[str, list[int] | None]
+    manifest: NotRequired[str]
+
+
+def _write_json(path: Path, data: Mapping[str, object]) -> None:
     stream = NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False)
     tmp = Path(stream.name)
     try:
@@ -30,18 +50,17 @@ def _write_json(path: Path, data: dict) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def _lock(stream: IO[bytes]) -> None:
-    try:
-        if sys.platform == "win32":
-            import msvcrt
+def _path(raw: object) -> Path:
+    if not isinstance(raw, str) or not raw:
+        raise ValueError("Invalid file path in render record")
+    return Path(raw)
 
-            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
 
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as exc:
-        raise ValueError(f"Another render owns {Path(stream.name).parent}") from exc
+def _names(data: Manifest, key: str) -> list[str]:
+    values = data.get(key, [])
+    if not isinstance(values, (list, tuple)) or not all(isinstance(v, str) for v in values):
+        raise ValueError(f"Invalid {key} in render record")
+    return list(values)
 
 
 def _target(root: Path, relative: Path) -> Path:
@@ -77,13 +96,15 @@ class RenderRun:
         self.clean = clean
         self.root = out.resolve()
         self.journal = self.root / ".quadros-recovery.json"
-        self.entries: dict[Path, dict] = {p: {"snapshot": str(p), "status": "pending", "images": 0} for p in snapshots}
+        self.entries: dict[Path, _IndexEntry] = {
+            p: {"snapshot": str(p), "status": "pending", "images": 0} for p in snapshots
+        }
         self.owners: dict[Path, Path] = {}
         self.snapshots = snapshots
 
     def _index(self, status: str, error: str | None = None) -> None:
         entries = list(self.entries.values())
-        data = {
+        data: Manifest = {
             "version": 2,
             "produced_at": datetime.now(timezone.utc).isoformat(),
             "status": status,
@@ -98,9 +119,8 @@ class RenderRun:
 
     def __enter__(self) -> RenderRun:
         self.root.mkdir(parents=True, exist_ok=True)
-        self.lock = (self.root / ".quadros.lock").open("a+b")
+        self.lock = output_lock(self.root)
         try:
-            _lock(self.lock)
             self._index("pending")
             self._recover()
             if not self.snapshots or len(self.entries) != len(self.snapshots):
@@ -117,7 +137,7 @@ class RenderRun:
             pending = [e for e in self.entries.values() if e["status"] == "pending"]
             if exc is not None or any(e["status"] != "success" for e in self.entries.values()):
                 for entry in pending:
-                    entry.update(status="skipped", error="Run aborted before rendering")
+                    entry.update({"status": "skipped", "error": "Run aborted before rendering"})
                 reason = "Incomplete run" if exc is None else (str(exc) or type(exc).__name__)
                 self._index("failed", reason)
                 if exc is None:
@@ -133,11 +153,11 @@ class RenderRun:
         try:
             yield
         except BaseException as exc:
-            entry.update(status="failed", error=str(exc) or type(exc).__name__)
+            entry.update({"status": "failed", "error": str(exc) or type(exc).__name__})
             raise
 
     @contextmanager
-    def snapshot(self, snapshot: Path, manifest: Path) -> Iterator[tuple[Path, dict]]:
+    def snapshot(self, snapshot: Path, manifest: Path) -> Iterator[tuple[Path, Manifest]]:
         with self.checking(snapshot):
             _target(self.root, manifest)
             work = Path(mkdtemp(dir=self.root, prefix=".quadros-stage-"))
@@ -145,7 +165,7 @@ class RenderRun:
             stage.mkdir()
             _write_json(self.journal, {"work": work.name, "files": {}})
             try:
-                record: dict = {}
+                record: Manifest = {}
                 yield stage, record
                 self._publish(snapshot, work, manifest, record)
             finally:
@@ -159,11 +179,11 @@ class RenderRun:
         files = journal.get("files")
         if not isinstance(files, dict) or not isinstance(journal.get("work"), str):
             raise ValueError(f"Invalid recovery record: {self.journal}")
-        work = _target(self.root, Path(journal["work"]))
+        work = _target(self.root, _path(journal["work"]))
         if work.parent != self.root or not work.name.startswith(".quadros-stage-") or not (work / "new").is_dir():
             raise ValueError(f"Invalid recovery directory: {work}")
         if files:
-            _validate_names(Path(journal.get("manifest", "")), {Path(name) for name in files})
+            _validate_names(_path(journal.get("manifest")), {Path(name) for name in files})
         for name, identity in files.items():
             target = _target(self.root, Path(name))
             backup = _target(work / "old", Path(name))
@@ -177,7 +197,7 @@ class RenderRun:
         self.journal.unlink()
         shutil.rmtree(work, ignore_errors=True)
 
-    def _publish(self, snapshot: Path, work: Path, relative: Path, data: dict) -> None:
+    def _publish(self, snapshot: Path, work: Path, relative: Path, data: Manifest) -> None:
         stage = work / "new"
         manifest = _target(stage, relative)
         if Path(source_name(data)).resolve() != snapshot.resolve():
@@ -188,14 +208,14 @@ class RenderRun:
         data.setdefault("expected_frames", len(frames))
         dest = _target(self.root, relative)
         data["case_output_dir"] = str(dest.parent)
-        files = []
-        for record, frame in zip(data["images"], frames, strict=True):
+        files: list[Path] = []
+        for record, frame in zip(records_for(data, "images"), frames, strict=True):
             name = Path(frame["path"]).relative_to(stage)
             record.update(path=str(self.root / name), path_relative_to_output_root=str(name))
             files.append(name)
         for key in ("log_path", "events_path"):
             if key in data:
-                log = Path(data[key])
+                log = _path(data[key])
                 name = log.relative_to(stage)
                 data[key] = str(self.root / name)
                 files.append(name)
@@ -214,23 +234,25 @@ class RenderRun:
             if _target(self.root, name).exists() and name not in previous:
                 raise ValueError(f"Refusing to overwrite unrelated file {name}")
 
-        self._replace_set(work, relative, previous, files)
-        self.entries[snapshot].update(
+        entry = _IndexEntry(
+            snapshot=str(snapshot),
             status="success",
             manifest=str(dest),
             manifest_relative_to_output_root=str(relative),
             images=len(frames),
-            expected_frames=data["expected_frames"],
-            isocontours=len(data.get("isocontours", [])),
-            available_fields=data.get("available_fields", []),
-            skipped=data.get("skipped", []),
+            expected_frames=len(frames),
+            isocontours=len(records_for(data, "isocontours")),
+            available_fields=_names(data, "available_fields"),
+            skipped=records_for(data, "skipped"),
         )
+        self._replace_set(work, relative, previous, files)
+        self.entries[snapshot] = entry
 
     def _replace_set(self, work: Path, relative: Path, previous: set[Path], files: list[Path]) -> None:
         stage = work / "new"
         # Hard links retain the previous generation without copying large frames.
         # Record even newly created destinations so rollback can remove them.
-        changes = {}
+        changes: dict[str, list[int] | None] = {}
         for name in previous.union(files):
             target = _target(self.root, name)
             changes[str(name)] = _identity(stage / name) if (stage / name).is_file() else None
@@ -241,7 +263,8 @@ class RenderRun:
                     os.link(target, backup)
                 except OSError:
                     shutil.copy2(target, backup)
-        _write_json(self.journal, {"work": work.name, "manifest": str(relative), "files": changes})
+        journal: _Recovery = {"work": work.name, "manifest": str(relative), "files": changes}
+        _write_json(self.journal, journal)
         for name in files:
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -256,15 +279,15 @@ class RenderRun:
             return set()
         data = load_manifest(manifest)
         try:
-            source = Path(data.get("source_absolute") or source_name(data))
+            source = _path(data.get("source_absolute") or source_name(data))
             if source.resolve() != snapshot.resolve():
                 raise ValueError(f"{manifest} already belongs to {source}, requested {snapshot}")
             owned = {manifest}
-            owned.update(self.root / name for name in data.get("retained_outputs", []))
-            owned.update(frame_path(record, manifest, self.root) for record in data["images"])
+            owned.update(self.root / name for name in _names(data, "retained_outputs"))
+            owned.update(frame_path(record, manifest, self.root) for record in records_for(data, "images"))
             for key in ("log_path", "events_path"):
                 if key in data:
-                    owned.add(manifest.parent / Path(data[key]).name)
+                    owned.add(manifest.parent / _path(data[key]).name)
         except (KeyError, TypeError, AttributeError) as exc:
             raise ValueError(f"Cannot establish ownership from {manifest}") from exc
         return {p.relative_to(self.root) for p in owned}

@@ -2,47 +2,80 @@
 
 from __future__ import annotations
 
-import json
+import errno
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import NotRequired, TypedDict, cast
 
 from PIL import Image
 
+from .locking import output_lock
+from .validation import JsonObject, read_object
 
-def load_manifest(path: Path) -> dict:
+Manifest = JsonObject
+
+
+class _Layer(TypedDict):
+    field: str
+    value: float
+
+
+class VerifiedImage(TypedDict):
+    source_file: str
+    path: str
+    width: int
+    height: int
+    bytes: int
+    time: float | None
+    istep: int | None
+    scene: NotRequired[str]
+    view: NotRequired[str]
+    resolution: NotRequired[str]
+    field: NotRequired[str]
+    requested_field: NotRequired[str]
+    value: NotRequired[float]
+    composition_name: NotRequired[str | None]
+    layers: NotRequired[list[_Layer]]
+    path_relative_to_output_root: NotRequired[str]
+
+
+def load_manifest(path: Path) -> Manifest:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = read_object(path)
     except (OSError, ValueError) as exc:
         raise ValueError(f"Cannot read manifest {path}: {exc}") from exc
-    if not isinstance(data, dict):
-        raise ValueError(f"Invalid manifest {path}: expected a JSON object")
     if data.get("error"):
         raise ValueError(f"{path}: {data['error']}")
     return data
 
 
-def source_name(data: dict) -> str:
+def source_name(data: Manifest) -> str:
     # v1 indexes sometimes stored a null snapshot even when the file named it.
     for key in ("source_file", "snapshot", "input", "source"):
-        if isinstance(data.get(key), str) and data[key]:
-            return data[key]
+        value = data.get(key)
+        if isinstance(value, str) and value:
+            return value
     raise ValueError("Missing snapshot identity in manifest")
 
 
-def _records(data: dict, key: str) -> list[dict]:
+def records_for(data: Manifest, key: str) -> list[Manifest]:
     items = data.get(key, [])
     if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
         raise ValueError(f"Invalid {key} records in manifest")
     return items
 
 
-def _relative_path(root: Path, name: str) -> Path:
+def _relative_path(root: Path, name: object) -> Path:
+    if not isinstance(name, str) or not name.strip() or Path(name).is_absolute() or ".." in Path(name).parts:
+        raise ValueError(f"Invalid relative output path: {name!r}")
     path = root / name
     if not path.resolve().is_relative_to(root):
         raise ValueError(f"Path outside the output directory: {name}")
     return path
 
 
-def _legacy_path(base: Path, name: str) -> Path:
+def _legacy_path(base: Path, name: object) -> Path:
     """Older renderers wrote paths relative to the original working directory."""
     if not isinstance(name, str) or not name:
         raise ValueError("Missing path in manifest")
@@ -55,10 +88,12 @@ def _legacy_path(base: Path, name: str) -> Path:
     return base / path
 
 
-def frame_path(record: dict, manifest: Path, root: Path | None = None) -> Path:
+def frame_path(record: Manifest, manifest: Path, root: Path | None = None) -> Path:
     """Keep the recorded path intact so cleanup can reject symlinks before deleting files."""
-    relative = record.get("path_relative_to_output_root")
-    if isinstance(relative, str) and relative:
+    if "path_relative_to_output_root" in record:
+        relative = record["path_relative_to_output_root"]
+        if not isinstance(relative, str):
+            raise ValueError("Invalid relative output path in frame record")
         if root is None:
             # Per-snapshot manifests live in the case directory.
             root = manifest.parent.parent if Path(relative).parts[:1] == (manifest.parent.name,) else manifest.parent
@@ -66,16 +101,16 @@ def frame_path(record: dict, manifest: Path, root: Path | None = None) -> Path:
     return _legacy_path(manifest.parent, record.get("path", ""))
 
 
-def checked_frames(data: dict, manifest: Path, root: Path | None = None) -> list[dict]:
+def checked_frames(data: Manifest, manifest: Path, root: Path | None = None) -> list[VerifiedImage]:
     """Decode each image and return absolute paths usable by the movie encoder."""
     source = source_name(data)
     if data.get("status", "success") != "success" or data.get("exit_code", 0) != 0:
         raise ValueError(f"{source}: failed or incomplete render")
-    records = _records(data, "images")
+    records = records_for(data, "images")
     expected = data.get("expected_frames", len(records))
     if not records or type(expected) is not int or len(records) != expected:
         raise ValueError(f"{source}: expected {expected} frames, found {len(records)}")
-    frames = []
+    frames: list[VerifiedImage] = []
     seen = set()
     for record in records:
         path = frame_path(record, manifest, root).resolve()
@@ -94,32 +129,35 @@ def checked_frames(data: dict, manifest: Path, root: Path | None = None) -> list
             if record.get(key, value) != value:
                 raise ValueError(f"{path}: {key} is {value}, expected {record[key]}")
         frames.append(
-            {
-                "istep": data.get("nek_istep"),
-                "time": data.get("nek_time"),
-                **record,
-                **actual,
-                "path": str(path),
-                "source_file": source,
-            }
+            cast(
+                VerifiedImage,
+                {
+                    "istep": data.get("nek_istep"),
+                    "time": data.get("nek_time"),
+                    **record,
+                    **actual,
+                    "path": str(path),
+                    "source_file": source,
+                },
+            )
         )
     return frames
 
 
-def _verify(path: Path) -> tuple[list[dict], list[str]]:
-    path = (path / "manifest_index.json" if path.is_dir() else path).resolve()
+def _verify(path: Path) -> tuple[list[VerifiedImage], list[str]]:
     data = load_manifest(path)
     index = "manifests" in data or "manifest_count" in data
     root = path.parent if index else None
-    entries = _records(data, "manifests") if index else [{}]
-    requested = data.get("snapshots_requested", [])
+    entries = records_for(data, "manifests") if index else [{}]
+    requested = data.get("snapshots_requested", []) if index else []
+    if not isinstance(requested, list):
+        raise ValueError(f"{path}: invalid requested snapshots")
     lines = [f"{'index' if index else 'manifest'}: {path}"]
     if index:
         if data.get("exit_code") != 0 or data.get("status", "success") != "success":
             raise ValueError(f"{path}: failed or incomplete render")
         if (
-            not isinstance(requested, list)
-            or not all(isinstance(name, str) for name in requested)
+            not all(isinstance(name, str) for name in requested)
             or not entries
             or len(entries) != len(requested)
             or data.get("manifest_count") != len(entries)
@@ -127,17 +165,16 @@ def _verify(path: Path) -> tuple[list[dict], list[str]]:
             raise ValueError(f"{path}: inconsistent snapshot and manifest counts")
         lines.extend(["exit_code: 0", f"snapshots_requested: {len(requested)}", f"manifest_count: {len(entries)}"])
 
-    frames: list[dict] = []
+    frames: list[VerifiedImage] = []
     sources: set[str] = set()
     seen: set[str] = set()
     for entry in entries:
         if entry.get("error") or entry.get("status", "success") != "success":
             raise ValueError(f"Incomplete snapshot: {entry.get('error') or entry.get('snapshot')}")
         if root is not None:
-            relative = entry.get("manifest_relative_to_output_root")
             path = (
-                _relative_path(root, relative)
-                if isinstance(relative, str)
+                _relative_path(root, entry["manifest_relative_to_output_root"])
+                if "manifest_relative_to_output_root" in entry
                 else _legacy_path(root, entry.get("manifest", ""))
             ).resolve()
             data = load_manifest(path)
@@ -153,8 +190,10 @@ def _verify(path: Path) -> tuple[list[dict], list[str]]:
                 raise ValueError(f"Duplicate frame across snapshots: {frame['path']}")
             seen.add(frame["path"])
         frames.extend(batch)
-        contours = _records(data, "isocontours")
-        skipped = _records(data, "skipped") or [c for c in contours + _records(data, "scenes") if c.get("skipped")]
+        contours = records_for(data, "isocontours")
+        skipped = records_for(data, "skipped") or [
+            c for c in contours + records_for(data, "scenes") if c.get("skipped")
+        ]
         lines.append(f"{source}: images={len(batch)}, contours={len(contours)}")
         for item in skipped:
             label = item.get("label") or item.get("name") or "?"
@@ -168,9 +207,31 @@ def _verify(path: Path) -> tuple[list[dict], list[str]]:
     return frames, lines
 
 
+@contextmanager
+def verified_manifest(path: Path) -> Iterator[tuple[list[VerifiedImage], list[str]]]:
+    """Keep the same render generation locked while the caller consumes its frames."""
+    path = (path / "manifest_index.json" if path.is_dir() else path).resolve()
+    # Quadros publishes each snapshot in a case directory one level below the index.
+    root = path.parent
+    if path.name.endswith("_render_manifest.json") and (root.parent / "manifest_index.json").exists():
+        root = root.parent
+    try:
+        lock = output_lock(root, reader=True)
+    except OSError as exc:
+        # An archived read-only directory may predate the lock file.
+        if exc.errno not in (errno.EACCES, errno.EROFS) or (root / ".quadros.lock").exists():
+            raise
+        yield _verify(path)
+    else:
+        with lock:
+            yield _verify(path)
+
+
 def inspect_manifest(path: Path) -> str:
-    return "\n".join(_verify(path)[1])
+    with verified_manifest(path) as (_, lines):
+        return "\n".join(lines)
 
 
-def verified_images(path: Path) -> list[dict]:
-    return _verify(path)[0]
+def verified_images(path: Path) -> list[VerifiedImage]:
+    with verified_manifest(path) as (images, _):
+        return images

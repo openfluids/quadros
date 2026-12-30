@@ -2,18 +2,35 @@ import json
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Never, TypedDict
 
 import pytest
 from PIL import Image
 
 from quadros.encode import encode_frames, encode_manifest
+from quadros.outputs import RenderRun
 
 requires_ffmpeg = pytest.mark.skipif(
     not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="requires FFmpeg and ffprobe"
 )
 
 
-def _case(root: Path, *, steps=(40, 20), omit_front=False, mixed_sizes=False) -> Path:
+class _Options(TypedDict, total=False):
+    steps: tuple[int | None, ...]
+    omit_front: bool
+    mixed_sizes: bool
+
+
+class _Selection(TypedDict, total=False):
+    view: str
+    field: str
+    composition: str
+    fps: int
+
+
+def _case(
+    root: Path, *, steps: tuple[int | None, ...] = (40, 20), omit_front: bool = False, mixed_sizes: bool = False
+) -> Path:
     root.mkdir()
     entries = []
     for i, step in enumerate(steps):
@@ -54,7 +71,7 @@ def _movie_colors(out: Path) -> list[str]:
 
 @requires_ffmpeg
 @pytest.mark.parametrize("steps", [(40, 20), (None, None)])
-def test_verified_movie(tmp_path: Path, steps: tuple) -> None:
+def test_verified_movie(tmp_path: Path, steps: tuple[int | None, ...]) -> None:
     case = _case(tmp_path / "simulation's frames", steps=steps)
     out = tmp_path / "results" / "movie.mp4"
     encode_manifest(case, out, 17, view="front", scene="wake", field="p", value=0.2, resolution="small")
@@ -94,7 +111,7 @@ def test_explicit_glob_preserves_filename_order(tmp_path: Path) -> None:
         ({}, {"view": "side", "fps": 0}, "fps"),
     ],
 )
-def test_reject_bad_selection(tmp_path: Path, options: dict, selection: dict, error: str) -> None:
+def test_reject_bad_selection(tmp_path: Path, options: _Options, selection: _Selection, error: str) -> None:
     case = _case(tmp_path / "case", **options)
     with pytest.raises(ValueError, match=error):
         encode_manifest(case, tmp_path / "movie.mp4", **selection)
@@ -105,7 +122,7 @@ def test_encoder_failure_preserves_movie(tmp_path: Path, monkeypatch: pytest.Mon
     out = tmp_path / "movie.mp4"
     out.write_bytes(b"original")
 
-    def fail(cmd, **kwargs):
+    def fail(cmd: list[str], **kwargs: object) -> Never:
         Path(cmd[-1]).write_bytes(b"partial")
         raise subprocess.CalledProcessError(1, cmd)
 
@@ -138,3 +155,43 @@ def test_select_composition_without_mixing_individual_frames(tmp_path: Path) -> 
     manifest.write_text(json.dumps(data))
     with pytest.raises(ValueError, match="composition layers"):
         encode_manifest(case, out, composition="combined")
+
+
+def test_value_selection_accepts_roundoff_but_rejects_ambiguity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = _case(tmp_path / "case", steps=(1,))
+    manifest = case / "manifest0.json"
+    data = json.loads(manifest.read_text())
+    data["images"][0]["value"] = 0.1 + 0.2
+    manifest.write_text(json.dumps(data))
+    out = tmp_path / "movie.mp4"
+    encoded: list[Path] = []
+
+    def record(paths: list[Path], out: Path, fps: int) -> None:
+        encoded.extend(paths)
+
+    monkeypatch.setattr("quadros.encode._encode", record)
+    encode_manifest(case, out, value=0.3)
+    assert encoded == [case / "source0_front.png"]
+    data["images"][1].update(value=0.3, view="front")
+    manifest.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="ambiguous.*value"):
+        encode_manifest(case, out, value=0.3)
+
+
+def test_encoder_holds_reader_lock_until_movie_is_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    case = _case(tmp_path / "case")
+    out = tmp_path / "movie.mp4"
+
+    def run(cmd: list[str], **kwargs: object) -> None:
+        with pytest.raises(ValueError, match="reader"), RenderRun(case, [Path("source0")]):
+            pytest.fail("writer accepted while FFmpeg was running")
+        Path(cmd[-1]).write_bytes(b"encoded")
+
+    monkeypatch.setattr("quadros.encode._resolve_ffmpeg", lambda: "ffmpeg")
+    monkeypatch.setattr("subprocess.run", run)
+    encode_manifest(case, out, view="side")
+    assert out.read_bytes() == b"encoded"
+    with pytest.raises(ValueError, match="Incomplete run"), RenderRun(case, [Path("source0")]):
+        pass

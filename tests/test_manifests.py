@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import errno
 import json
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -91,6 +93,9 @@ def test_failed_replacement_rolls_back_whole_set(tmp_path: Path, monkeypatch: py
         inspect_manifest(tmp_path)
     if crash:
         assert (tmp_path / ".quadros-recovery.json").is_file()
+    else:
+        assert not (tmp_path / ".quadros-recovery.json").exists()
+        assert previous == {p: p.read_bytes() for p in (tmp_path / "case").iterdir()}
     with RenderRun(tmp_path, [A]) as run:
         assert previous == {p: p.read_bytes() for p in (tmp_path / "case").iterdir()}
         _render(run)
@@ -197,13 +202,13 @@ def test_invalid_recovery_entries_are_rejected_before_cleanup(tmp_path: Path) ->
 
 
 @pytest.mark.parametrize("fail", [True, False])
-def test_only_write_full_index_at_start_and_finish(tmp_path, monkeypatch, fail):
+def test_only_write_full_index_at_start_and_finish(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail: bool) -> None:
     from quadros import outputs
 
     statuses = []
     write = outputs._write_json
 
-    def track(path, data):
+    def track(path: Path, data: Mapping[str, object]) -> None:
         if path.name == "manifest_index.json":
             statuses.append(data["status"])
         write(path, data)
@@ -226,7 +231,7 @@ def test_only_write_full_index_at_start_and_finish(tmp_path, monkeypatch, fail):
 
 
 @pytest.mark.parametrize("legacy", [True, False])
-def test_cleanup_rejects_replaced_frame_symlink(tmp_path, legacy):
+def test_cleanup_rejects_replaced_frame_symlink(tmp_path: Path, legacy: bool) -> None:
     with RenderRun(tmp_path, [A]) as run:
         _render(run, views=("front", "side"))
     if legacy:
@@ -243,3 +248,54 @@ def test_cleanup_rejects_replaced_frame_symlink(tmp_path, legacy):
     with pytest.raises(ValueError, match="Unsafe render destination"), RenderRun(tmp_path, [A]) as run:
         _render(run, views=("front",))
     assert side.is_symlink() and original.read_bytes() == before
+
+
+@pytest.mark.parametrize("bad_path", [None, 1, "", "   ", "../case/image.png"])
+@pytest.mark.parametrize("index", [True, False])
+def test_invalid_relative_path_never_falls_back_to_legacy(tmp_path: Path, bad_path: object, index: bool) -> None:
+    with RenderRun(tmp_path, [A]) as run:
+        _render(run)
+    path = tmp_path / ("manifest_index.json" if index else MANIFEST)
+    data = json.loads(path.read_text())
+    if index:
+        data["manifests"][0]["manifest_relative_to_output_root"] = bad_path
+    else:
+        data["images"][0]["path_relative_to_output_root"] = bad_path
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="Invalid relative output path"):
+        inspect_manifest(tmp_path)
+
+
+@pytest.mark.parametrize("relative", [Path("."), Path("manifest_index.json"), MANIFEST])
+def test_verification_blocks_concurrent_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative: Path) -> None:
+    from quadros import manifests
+
+    with RenderRun(tmp_path, [A, B]) as run:
+        _render(run, A)
+        _render(run, B)
+
+    load = manifests.load_manifest
+
+    def retry(path: Path) -> manifests.Manifest:
+        data = load(path)
+        with pytest.raises(ValueError, match="reader"), RenderRun(tmp_path, [A, B]):
+            pytest.fail("retry was allowed during verification")
+        return data
+
+    monkeypatch.setattr(manifests, "load_manifest", retry)
+    assert verified_images(tmp_path / relative)
+
+
+def test_read_only_archive_without_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with RenderRun(tmp_path, [A]) as run:
+        _render(run)
+    (tmp_path / ".quadros.lock").unlink()
+
+    def read_only(root: Path, *, reader: bool) -> None:
+        raise OSError(errno.EROFS, "Read-only file system")
+
+    monkeypatch.setattr("quadros.manifests.output_lock", read_only)
+    assert verified_images(tmp_path)
+    (tmp_path / ".quadros.lock").touch()
+    with pytest.raises(OSError):
+        verified_images(tmp_path)
